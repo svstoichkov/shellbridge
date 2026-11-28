@@ -1,0 +1,27 @@
+# Builds shellbridge.exe (native AOT, win-x64) with your relay's address and agent key
+# built in, so the person at the PC only has to run it.
+#
+#   ./build.ps1 -Relay wss://relay.example.com/agent -AgentKey <key>
+#
+# Needs the .NET 10 SDK and Visual Studio's "Desktop development with C++" tools.
+param(
+    [Parameter(Mandatory)] [string]$Relay,
+    [Parameter(Mandatory)] [string]$AgentKey,
+    [string]$Output = ''
+)
+$ErrorActionPreference = 'Stop'
+if (-not $Output) { $Output = Join-Path $PSScriptRoot 'publish' }
+
+if ($Relay -notmatch '^wss?://') { throw "Relay must be a ws:// or wss:// URL, e.g. wss://relay.example.com/agent" }
+if ($AgentKey -match '[;,\s]') { throw "AgentKey must not contain spaces, commas or semicolons" }
+
+# The AOT link step looks for vswhere.exe on PATH.
+$installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+if ((Test-Path $installer) -and -not (Get-Command vswhere.exe -ErrorAction SilentlyContinue)) {
+    $env:PATH = "$installer;$env:PATH"
+}
+
+dotnet publish "$PSScriptRoot\Shellbridge.Agent.csproj" -c Release -o $Output "-p:ShellbridgeRelay=$Relay" "-p:ShellbridgeAgentKey=$AgentKey"
+if ($LASTEXITCODE) { throw 'dotnet publish failed' }
+$exe = Join-Path $Output 'shellbridge.exe'
+'{0:N1} MB  {1}' -f ((Get-Item $exe).Length / 1MB), $exe
