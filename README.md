@@ -134,11 +134,11 @@ How the remote session behaves: up to 8 named PowerShell sessions per PC, each w
 
 ## Operator API
 
-All endpoints need `Authorization: Bearer <operator token>`. Everything under `/api/session/` also needs `X-Shellbridge-Code: <session code>`, which selects the PC; without a matching code it answers 403, and after 10 wrong codes in a minute, 429.
+All endpoints need `Authorization: Bearer <operator token>` and `X-Shellbridge-Client: <version>`. Everything under `/api/session/` also needs `X-Shellbridge-Code: <session code>`, which selects the PC; without a matching code it answers 403, and after 10 wrong codes in a minute, 429.
 
 | Request | Response |
 |---------|----------|
-| `GET /api/sessions` | PCs with a session on, without codes: `[{host, user, os, elevated, ps, agent, caps, ip, connectedAt, lastSeen, busy}]` |
+| `GET /api/sessions` | PCs with a session on, without codes: `[{host, user, os, elevated, ps, agent, ip, connectedAt, lastSeen, busy, busyShells}]` |
 | `POST /api/session/connect` | Has the agent confirm the code; the session's info as above |
 | `POST /api/session/exec?timeout=120&shell=main`, body: script as `text/plain` | `{shell, cwd, output, hadErrors, exitCode, durationMs, timedOut, truncated, note}`; 409 while another command runs in that shell; 422 when the shell cannot be opened |
 | `POST /api/session/shells` | `{shells: [{name, busy, cwd, startedAt, lastCommandAt}]}` |
@@ -148,7 +148,11 @@ All endpoints need `Authorization: Bearer <operator token>`. Everything under `/
 | `POST /api/session/screenshot`, JSON body `{monitor?, x?, y?, width?, height?, maxWidth?}` (screen pixels; `monitor` -1 = whole desktop) | `{png (base64), x, y, width, height, imageWidth, imageHeight, cursor: {x, y}, monitors: [{x, y, width, height, primary}]}` |
 | `POST /api/session/input`, JSON body `{action: click\|move\|drag\|scroll\|type\|key, x?, y?, x2?, y2?, button?, count?, amount?, horizontal?, text?, keys?}` (screen pixels) | `{ok: true}`; 422 with `{error}` when Windows refuses it |
 
-Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command. `caps` lists what the agent can do (`exec`, `screen`, `input`, `code` when it checks codes itself, `shells` for more than one PowerShell session). Agents before 1.3 have only the `main` shell. Agents before 1.1 can only run commands; agents before 1.2 have no Start session button, and their code is the session id they show.
+Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command.
+
+## Versions
+
+There is no backwards compatibility: the relay accepts only agents and operator CLIs of exactly its own version (`relay/package.json`, shown at `/healthz`). An agent of any other version is refused when it connects, and its window asks for the current exe; an older or newer CLI gets 426 and must be updated. Release the relay, the agent and the skill together, and rebuild the agent for every relay update.
 
 ## Limits
 

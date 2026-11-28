@@ -11,7 +11,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.3.0";
+    public const string Version = "1.3.1";
 
     static int Main(string[] args)
     {
@@ -272,7 +272,6 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
     Task SendHello() => Send(w =>
     {
         w.WriteString("t", "hello");
-        w.WriteNumber("v", 2);
         w.WriteString("sid", sid);
         w.WriteString("secret", secret);
         w.WriteString("codeHash", CodeHash);
@@ -281,10 +280,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
         w.WriteString("os", info.Os);
         w.WriteBoolean("elevated", info.Elevated);
         w.WriteString("ps", info.PowerShell);
-        w.WriteString("agent", Program.Version);
-        w.WriteStartArray("caps");
-        foreach (var cap in new[] { "exec", "screen", "input", "code", "shells" }) w.WriteStringValue(cap);
-        w.WriteEndArray();
+        w.WriteString("agent", Program.Version); // the relay accepts only its own version
     });
 
     /// <summary>Reads messages until the socket closes; returns whether the relay welcomed us.</summary>
@@ -330,8 +326,23 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
             if (type == "error")
             {
                 var errorCode = m.TryGetProperty("code", out var c) ? c.GetString() : null;
-                if (errorCode == "sid_taken") sid = Random(16);
-                else Ui.Fail("Refused by the server", "The server refused the connection: " + (m.TryGetProperty("message", out var msg) ? msg.GetString() : errorCode));
+                var errorText = m.TryGetProperty("message", out var msg) ? msg.GetString() : errorCode;
+                if (errorCode == "sid_taken")
+                {
+                    sid = Random(16);
+                }
+                else if (errorCode == "outdated")
+                {
+                    // Retrying cannot help: the server accepts only its own version.
+                    _ = Task.Run(() => Session.End(
+                        $"This is shellbridge {Program.Version}, and the server only accepts the newest version. Download the current shellbridge.exe from your helper and run that instead.",
+                        "The server refused this version: " + errorText, UiState.Error, "Update needed"));
+                    return welcomed;
+                }
+                else
+                {
+                    Ui.Fail("Refused by the server", "The server refused the connection: " + errorText);
+                }
                 continue;
             }
             if (id is null || type is null) continue;

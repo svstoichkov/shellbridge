@@ -48,6 +48,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+# The relay accepts only an operator CLI of exactly its own version.
+VERSION = '1.3.1'
 CONFIG_FILE = Path.home() / '.shellbridge.json'
 STATE_DIR = Path(tempfile.gettempdir()) / 'shellbridge'
 CURRENT = STATE_DIR / 'current.json'
@@ -82,6 +84,7 @@ class Relay:
         data = body.encode('utf-8') if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method)
         req.add_header('Authorization', 'Bearer ' + self.token)
+        req.add_header('X-Shellbridge-Client', VERSION)
         if code:
             req.add_header('X-Shellbridge-Code', code)
         if data is not None:
@@ -132,9 +135,7 @@ def to_screen(code, x, y, screen):
 def describe(s):
     admin = 'admin' if s['elevated'] else 'not admin'
     busy = ', busy' if s.get('busy') else ''
-    caps = s.get('caps') or ['exec']
-    extra = '' if 'screen' in caps else ', commands only (agent before 1.1)'
-    return (f"{s['host']}  {s['user']} ({admin}{busy}{extra})\n"
+    return (f"{s['host']}  {s['user']} ({admin}{busy})\n"
             f"    {s['os']}, PowerShell {s['ps']}, agent {s['agent']}, from {s['ip']}, since {s['connectedAt']}")
 
 

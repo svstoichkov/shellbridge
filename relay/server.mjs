@@ -11,6 +11,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
+// The relay accepts only agents and operator CLIs of exactly this version: no backwards compatibility.
+const VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const PORT = Number(process.env.PORT || 8080);
 const AGENT_KEY = secret('AGENT_KEY');
 const OPERATOR_TOKEN = secret('OPERATOR_TOKEN');
@@ -26,16 +28,14 @@ const HELLO_TIMEOUT_MS = 10_000;
 const PING_MS = 25_000;
 const MAX_CODE_FAILURES = 10; // wrong or unknown codes per minute, across the API
 const SID_RE = /^[A-Za-z0-9]{4,32}$/;
-const CODE_RE = /^[A-Z0-9]{4,12}$/;
 const SHELL_RE = /^[A-Za-z0-9_-]{1,24}$/;
 const MAIN_SHELL = 'main';
 const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key'];
 
 /**
- * sid -> { ws, sid, secret, codeHash, legacyCode, info, ip, connectedAt, lastSeen, busyShells (Set of shell names), uiBusy,
+ * sid -> { ws, sid, secret, codeHash, info, ip, connectedAt, lastSeen, busyShells (Set of shell names), uiBusy,
  *          pending: Map<id, {resolve, reject, timer}> }
- * sid is the agent's random routing id, never shown to anyone. codeHash is sha256("<sid>:<code>");
- * agents before 1.2 send none, and their sid is the code shown in their window (legacyCode).
+ * sid is the agent's random routing id, never shown to anyone. codeHash is sha256("<sid>:<code>").
  */
 const sessions = new Map();
 const codeFailures = [];
@@ -80,7 +80,7 @@ function label(s) {
 
 function findByCode(code) {
   for (const s of sessions.values()) {
-    if (s.codeHash ? sameSecret(codeHash(s.sid, code), s.codeHash) : sameSecret(code, s.legacyCode)) return s;
+    if (sameSecret(codeHash(s.sid, code), s.codeHash)) return s;
   }
   return null;
 }
@@ -137,7 +137,6 @@ function publicInfo(s) {
     elevated: s.info.elevated,
     ps: s.info.ps,
     agent: s.info.agent,
-    caps: s.info.caps,
     ip: s.ip,
     connectedAt: s.connectedAt,
     lastSeen: s.lastSeen,
@@ -173,11 +172,16 @@ wss.on('connection', (ws, req) => {
 
     if (msg.t === 'hello' && sid === null) {
       clearTimeout(helloTimer);
+      if (msg.agent !== VERSION) {
+        send(ws, { t: 'error', code: 'outdated', message: `this is shellbridge ${msg.agent || 'unknown'}; the relay accepts only ${VERSION}: download the current shellbridge.exe` });
+        ws.close(4004, 'outdated');
+        log('refused agent version', String(msg.agent || 'unknown'), ip);
+        return;
+      }
       const wanted = String(msg.sid || '');
       const hash = typeof msg.codeHash === 'string' && /^[0-9a-f]{64}$/.test(msg.codeHash) ? msg.codeHash : null;
-      const legacyCode = hash ? null : normalizeCode(wanted);
-      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || (!hash && !CODE_RE.test(legacyCode))) {
-        send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id, code or secret' });
+      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || !hash) {
+        send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id, code hash or secret' });
         ws.close(4000, 'bad hello');
         return;
       }
@@ -204,7 +208,6 @@ wss.on('connection', (ws, req) => {
         sid,
         secret: msg.secret,
         codeHash: hash,
-        legacyCode,
         ip,
         info: {
           host: String(msg.host || ''),
@@ -213,8 +216,6 @@ wss.on('connection', (ws, req) => {
           elevated: Boolean(msg.elevated),
           ps: String(msg.ps || ''),
           agent: String(msg.agent || ''),
-          // Agents before 1.1 send no caps and can only run commands.
-          caps: Array.isArray(msg.caps) ? msg.caps.map(String) : ['exec'],
         },
         connectedAt: existing ? existing.connectedAt : now,
         lastSeen: now,
@@ -310,6 +311,10 @@ function serveExe(req, res) {
 
 async function handleApi(req, res, url) {
   if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
+  const client = req.headers['x-shellbridge-client'];
+  if (client !== VERSION) {
+    return json(res, 426, { error: `this operator CLI is version ${client || 'unknown'}; the relay accepts only ${VERSION}: update the shellbridge skill` });
+  }
 
   // Connected PCs, without anything that would let you act on one: that takes the code.
   if (url.pathname === '/api/sessions' && req.method === 'GET') {
@@ -329,19 +334,14 @@ async function handleApi(req, res, url) {
     log('wrong session code', action, clientIp(req));
     return json(res, 403, { error: 'no PC has that session code: check it with the person at the PC (it changes every time they start a session)' });
   }
-  const hasCodeCheck = s.info.caps.includes('code');
-  const hasShells = s.info.caps.includes('shells');
   const shell = url.searchParams.get('shell') || MAIN_SHELL;
   if (!SHELL_RE.test(shell)) return json(res, 400, { error: 'a shell name is 1-24 letters, digits, dashes or underscores' });
   const shellKey = shell.toLowerCase();
-  if (!hasShells && (shellKey !== MAIN_SHELL || action === 'close-shell')) {
-    return json(res, 400, { error: `this agent (version ${s.info.agent || 'unknown'}) has a single PowerShell session; more need shellbridge 1.3 or later` });
-  }
 
   try {
     switch (action) {
       case 'connect': {
-        if (hasCodeCheck) await request(s, { t: 'verify', code }, 15_000);
+        await request(s, { t: 'verify', code }, 15_000);
         log('operator connected', label(s));
         return json(res, 200, publicInfo(s));
       }
@@ -359,7 +359,6 @@ async function handleApi(req, res, url) {
         }
       }
       case 'shells': {
-        if (!hasShells) return json(res, 200, { shells: [{ name: MAIN_SHELL, busy: s.busyShells.has(MAIN_SHELL) }] });
         const r = await request(s, { t: 'shells', code }, 15_000);
         return json(res, 200, { shells: Array.isArray(r.shells) ? r.shells : [] });
       }
@@ -409,7 +408,7 @@ async function handleExec(req, res, url, s, code, shell, shellKey) {
   log('exec', label(s), `shell=${shell}`, `timeout=${timeout}s`, JSON.stringify(cmd.length > 300 ? cmd.slice(0, 300) + '…' : cmd));
   try {
     // The agent enforces the timeout itself; the margin covers restarting PowerShell (or opening a new shell).
-    const r = await request(s, { t: 'exec', code, cmd, timeout, ...(shellKey === MAIN_SHELL ? {} : { shell }) }, (timeout + 45) * 1000);
+    const r = await request(s, { t: 'exec', code, cmd, timeout, shell }, (timeout + 45) * 1000);
     log('result', label(s), `errors=${Boolean(r.hadErrors)}`, `exit=${r.exitCode ?? '-'}`, `timedOut=${Boolean(r.timedOut)}`, `${Date.now() - started}ms`);
     return json(res, 200, {
       shell: r.shell || shell,
@@ -429,11 +428,6 @@ async function handleExec(req, res, url, s, code, shell, shellKey) {
 
 /** Screenshots and mouse/keyboard input: one at a time per session, alongside a running command. */
 async function handleScreen(req, res, s, code, action) {
-  const cap = action === 'screenshot' ? 'screen' : 'input';
-  if (!s.info.caps.includes(cap)) {
-    const what = action === 'screenshot' ? 'take screenshots' : 'control the mouse and keyboard';
-    return json(res, 400, { error: `this agent (version ${s.info.agent || 'unknown'}) cannot ${what}; it needs shellbridge 1.1 or later` });
-  }
   let body;
   try {
     const text = await readBody(req, 1024 * 1024);
@@ -474,7 +468,7 @@ async function handleScreen(req, res, s, code, action) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://relay');
   try {
-    if (url.pathname === '/healthz') return json(res, 200, { ok: true, sessions: sessions.size });
+    if (url.pathname === '/healthz') return json(res, 200, { ok: true, version: VERSION, sessions: sessions.size });
     if (DOWNLOAD_PATH && url.pathname === DOWNLOAD_PATH && (req.method === 'GET' || req.method === 'HEAD')) return serveExe(req, res);
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     return json(res, 404, { error: 'not found' });
@@ -495,7 +489,7 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
-server.listen(PORT, () => log(`shellbridge relay listening on :${PORT}${DOWNLOAD_PATH ? `, serving ${DOWNLOAD_PATH}` : ''}`));
+server.listen(PORT, () => log(`shellbridge relay ${VERSION} listening on :${PORT}${DOWNLOAD_PATH ? `, serving ${DOWNLOAD_PATH}` : ''}`));
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
