@@ -2,8 +2,9 @@
 // WebSocket while the person at the PC has a session started. The operator runs
 // PowerShell on it and sees and controls its screen through /api, but only with the
 // session code shown in that PC's window (header X-Shellbridge-Code); the agent checks
-// the code again on every request. The relay never stores or lists codes: agents send
-// a salted hash of theirs.
+// the code again on every request. The relay keeps no codes, only a hash of each to find
+// the session, and never lists or logs them. It is still trusted: it sees each code in the
+// operator's requests and every command, output and screenshot (see README, Security model).
 // It also serves the download page (/, /downloads.json) and the downloads themselves.
 // Expose only those and /agent publicly; keep /api private (see README).
 import http from 'node:http';
@@ -20,6 +21,16 @@ const OPERATOR_TOKEN = secret('OPERATOR_TOKEN');
 const EXE_PATH = process.env.EXE_PATH || '';
 
 const MAX_SESSIONS = 20;
+// The agent key is built into every downloadable exe, so anyone can open /agent: these keep
+// one address from filling the relay or its memory.
+const MAX_SESSIONS_PER_IP = 3;
+const MAX_SOCKETS_PER_IP = 6; // agent sockets, with or without a session yet
+const MAX_UPGRADES_PER_IP = 30; // agent connection attempts per minute
+const MAX_PENDING = 50; // sockets that have not said hello yet, from all addresses
+const MAX_HELLO_BYTES = 16 * 1024;
+const MAX_MESSAGE_BYTES = 32 * 1024 * 1024; // the largest agent reply: a 4096 px wide screenshot or 1M characters of output
+const MAX_FIELD = 128; // characters kept of the PC name, user, OS and versions an agent reports
+const MAX_IMAGE_WIDTH = 4096;
 const DEFAULT_TIMEOUT = 120; // seconds a command may run
 const MAX_TIMEOUT = 3600;
 const MAX_COMMAND_BYTES = 8 * 1024 * 1024;
@@ -40,6 +51,9 @@ const MAX_POINTS = 500; // per drag path
  */
 const sessions = new Map();
 const codeFailures = [];
+const socketsByIp = new Map(); // ip -> open agent sockets
+const upgradesByIp = new Map(); // ip -> timestamps of recent agent connection attempts
+let pending = 0;
 
 function secret(name) {
   const file = process.env[`${name}_FILE`];
@@ -61,9 +75,51 @@ function sameSecret(a, b) {
   return crypto.timingSafeEqual(x, y);
 }
 
+function isPrivateAddress(addr) {
+  return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:|fe80:)/i.test(addr);
+}
+
+/**
+ * The client's address. X-Forwarded-For counts only when the request came from a private
+ * address (the reverse proxy in front of the relay), and then its last entry, the one that
+ * proxy added: anything before it was sent by the client and could be made up.
+ */
 function clientIp(req) {
+  const peer = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
   const fwd = req.headers['x-forwarded-for'];
-  return (typeof fwd === 'string' && fwd.split(',')[0].trim()) || req.socket.remoteAddress || '';
+  if (typeof fwd === 'string' && isPrivateAddress(peer)) {
+    const last = fwd.split(',').map((s) => s.trim()).filter(Boolean).pop();
+    if (last) return last.replace(/^::ffff:/, '');
+  }
+  return peer;
+}
+
+/** A field an agent reports, as shown and logged: one line, control characters removed, at most MAX_FIELD characters. */
+function field(value) {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').trim().slice(0, MAX_FIELD);
+}
+
+/** What the log says about a command: its size and the start of its hash, never its text (it may hold secrets). */
+function fingerprint(text) {
+  return `${text.length} chars, sha256 ${crypto.createHash('sha256').update(text).digest('hex').slice(0, 12)}`;
+}
+
+/** A batch of input actions as logged: what was done where, without the text typed. */
+function describeActions(actions) {
+  return actions
+    .map((a) => {
+      if (a.action === 'type') return `type(${(a.text || '').length} chars)`;
+      if (a.action === 'key') return `key(${field(a.keys).slice(0, 40)})`;
+      if (a.action === 'drag') return `drag(${a.points.length} points)`;
+      if (a.action === 'wait') return `wait(${a.ms ?? ''})`;
+      return `${a.action}(${a.x ?? ''},${a.y ?? ''})`;
+    })
+    .join(' ')
+    .slice(0, 600);
+}
+
+function clampWidth(n) {
+  return n === undefined ? undefined : Math.min(Math.max(n, 64), MAX_IMAGE_WIDTH);
 }
 
 function normalizeCode(code) {
@@ -148,11 +204,20 @@ function publicInfo(s) {
 
 // ---------------------------------------------------------------- agents
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
 wss.on('connection', (ws, req) => {
   const ip = clientIp(req);
   let sid = null;
+  let greeted = false;
+  pending++;
+  socketsByIp.set(ip, (socketsByIp.get(ip) || 0) + 1);
+  const leavePending = () => {
+    if (!greeted) {
+      greeted = true;
+      pending--;
+    }
+  };
   ws.isAlive = true;
   ws.on('pong', () => {
     ws.isAlive = true;
@@ -164,6 +229,10 @@ wss.on('connection', (ws, req) => {
 
   ws.on('message', (data, isBinary) => {
     if (isBinary) return;
+    if (sid === null && data.length > MAX_HELLO_BYTES) {
+      ws.terminate();
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(data.toString('utf8'));
@@ -173,15 +242,16 @@ wss.on('connection', (ws, req) => {
 
     if (msg.t === 'hello' && sid === null) {
       clearTimeout(helloTimer);
+      leavePending();
       if (msg.agent !== VERSION) {
-        send(ws, { t: 'error', code: 'outdated', message: `this is shellbridge ${msg.agent || 'unknown'}; the relay accepts only ${VERSION}: download the current shellbridge.exe` });
+        send(ws, { t: 'error', code: 'outdated', message: `this is shellbridge ${field(msg.agent) || 'unknown'}; the relay accepts only ${VERSION}: download the current shellbridge.exe` });
         ws.close(4004, 'outdated');
-        log('refused agent version', String(msg.agent || 'unknown'), ip);
+        log('refused agent version', field(msg.agent) || 'unknown', ip);
         return;
       }
       const wanted = String(msg.sid || '');
       const hash = typeof msg.codeHash === 'string' && /^[0-9a-f]{64}$/.test(msg.codeHash) ? msg.codeHash : null;
-      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || !hash) {
+      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || msg.secret.length > 256 || !hash) {
         send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id, code hash or secret' });
         ws.close(4000, 'bad hello');
         return;
@@ -195,6 +265,12 @@ wss.on('connection', (ws, req) => {
       if (!existing && sessions.size >= MAX_SESSIONS) {
         send(ws, { t: 'error', code: 'full', message: 'too many sessions' });
         ws.close(4002, 'full');
+        return;
+      }
+      if (!existing && [...sessions.values()].filter((x) => x.ip === ip).length >= MAX_SESSIONS_PER_IP) {
+        send(ws, { t: 'error', code: 'full', message: `too many sessions from this address (at most ${MAX_SESSIONS_PER_IP})` });
+        ws.close(4002, 'full');
+        log('refused a session: too many from', ip);
         return;
       }
       if (existing) {
@@ -211,12 +287,12 @@ wss.on('connection', (ws, req) => {
         codeHash: hash,
         ip,
         info: {
-          host: String(msg.host || ''),
-          user: String(msg.user || ''),
-          os: String(msg.os || ''),
-          elevated: Boolean(msg.elevated),
-          ps: String(msg.ps || ''),
-          agent: String(msg.agent || ''),
+          host: field(msg.host),
+          user: field(msg.user),
+          os: field(msg.os),
+          elevated: msg.elevated === true,
+          ps: field(msg.ps),
+          agent: field(msg.agent),
         },
         connectedAt: existing ? existing.connectedAt : now,
         lastSeen: now,
@@ -244,6 +320,10 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     clearTimeout(helloTimer);
+    leavePending();
+    const left = (socketsByIp.get(ip) || 1) - 1;
+    if (left > 0) socketsByIp.set(ip, left);
+    else socketsByIp.delete(ip);
     const s = sid && sessions.get(sid);
     if (s && s.ws === ws) {
       failPending(s, 'the agent disconnected');
@@ -263,7 +343,25 @@ setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   }
+  const cutoff = Date.now() - 60_000;
+  for (const [ip, times] of upgradesByIp) {
+    while (times.length && times[0] < cutoff) times.shift();
+    if (!times.length) upgradesByIp.delete(ip);
+  }
 }, PING_MS).unref();
+
+/** Whether this address may open another agent socket now; counts the attempt. */
+function admitAgent(ip) {
+  const cutoff = Date.now() - 60_000;
+  const times = upgradesByIp.get(ip) || [];
+  while (times.length && times[0] < cutoff) times.shift();
+  times.push(Date.now());
+  upgradesByIp.set(ip, times);
+  if (times.length > MAX_UPGRADES_PER_IP) return 'too many connection attempts';
+  if ((socketsByIp.get(ip) || 0) >= MAX_SOCKETS_PER_IP) return 'too many connections from this address';
+  if (pending >= MAX_PENDING) return 'too many connections waiting';
+  return null;
+}
 
 // ---------------------------------------------------------------- HTTP
 
@@ -562,7 +660,7 @@ async function handleExec(req, res, url, s, code, shell, shellKey) {
   if (s.busyShells.has(shellKey)) return json(res, 409, { error: `a command is already running in shell '${shell}'; use another shell (--shell) or wait` });
   s.busyShells.add(shellKey);
   const started = Date.now();
-  log('exec', label(s), `shell=${shell}`, `timeout=${timeout}s`, JSON.stringify(cmd.length > 300 ? cmd.slice(0, 300) + '…' : cmd));
+  log('exec', label(s), `shell=${shell}`, `timeout=${timeout}s`, fingerprint(cmd));
   try {
     // The agent enforces the timeout itself; the margin covers restarting PowerShell (or opening a new shell).
     const r = await request(s, { t: 'exec', code, cmd, timeout, shell }, (timeout + 45) * 1000);
@@ -597,7 +695,7 @@ async function handleScreen(req, res, s, code, action) {
   s.uiBusy = true;
   try {
     if (action === 'screenshot') {
-      const r = await request(s, { t: 'screenshot', code, monitor: num('monitor'), x: num('x'), y: num('y'), width: num('width'), height: num('height'), maxWidth: num('maxWidth') }, 60_000);
+      const r = await request(s, { t: 'screenshot', code, monitor: num('monitor'), x: num('x'), y: num('y'), width: num('width'), height: num('height'), maxWidth: clampWidth(num('maxWidth')) }, 60_000);
       if (!r.ok) {
         log('screenshot failed', label(s), r.error);
         return json(res, 422, { error: r.error || 'screenshot failed' });
@@ -616,10 +714,9 @@ async function handleScreen(req, res, s, code, action) {
     const msg = { t: 'input', code, actions };
     if (body.screenshot && typeof body.screenshot === 'object') {
       const shotNum = (k) => (Number.isFinite(body.screenshot[k]) ? Math.round(body.screenshot[k]) : undefined);
-      msg.screenshot = { monitor: shotNum('monitor'), x: shotNum('x'), y: shotNum('y'), width: shotNum('width'), height: shotNum('height'), maxWidth: shotNum('maxWidth'), settleMs: shotNum('settleMs') };
+      msg.screenshot = { monitor: shotNum('monitor'), x: shotNum('x'), y: shotNum('y'), width: shotNum('width'), height: shotNum('height'), maxWidth: clampWidth(shotNum('maxWidth')), settleMs: shotNum('settleMs') };
     }
-    const shown = actions.map((a) => (typeof a.text === 'string' && a.text.length > 60 ? { ...a, text: a.text.slice(0, 60) + '…' } : a));
-    log('input', label(s), JSON.stringify(shown).slice(0, 600), msg.screenshot ? '+ screenshot' : '');
+    log('input', label(s), describeActions(actions), msg.screenshot ? '+ screenshot' : '');
     const r = await request(s, msg, 120_000);
     const { t, id, ...result } = r;
     if (r.shot) log('screenshot', label(s), `${r.shot.width}x${r.shot.height} at ${r.shot.x},${r.shot.y} -> ${r.shot.imageWidth}x${r.shot.imageHeight}`);
@@ -655,7 +752,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://relay');
   try {
     const read = req.method === 'GET' || req.method === 'HEAD';
-    if (url.pathname === '/healthz') return json(res, 200, { ok: true, version: VERSION, sessions: sessions.size });
+    if (url.pathname === '/healthz') return json(res, 200, { ok: true, version: VERSION });
     if (url.pathname === '/' && read) {
       res.writeHead(200, PAGE_HEADERS);
       return res.end(req.method === 'HEAD' ? undefined : renderPage());
@@ -675,6 +772,12 @@ server.on('upgrade', (req, socket, head) => {
   const key = req.headers['x-shellbridge-key'];
   if (url.pathname !== '/agent' || typeof key !== 'string' || !sameSecret(key, AGENT_KEY)) {
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const refused = admitAgent(clientIp(req));
+  if (refused) {
+    socket.write(`HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: 60\r\n\r\n${refused}\n`);
     socket.destroy();
     return;
   }

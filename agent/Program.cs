@@ -1,31 +1,39 @@
 using System.Buffers;
 using System.Net.WebSockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.Win32;
 
+// The exe usually runs elevated from the Downloads folder: our P/Invokes load system DLLs
+// from System32 only, never from the exe's folder (see Native.LoadDllsFromSystem32Only).
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.4.0";
+    public const string Version = "1.5.0";
 
     static int Main(string[] args)
     {
+        Native.LoadDllsFromSystem32Only(); // first, before anything loads a DLL by name
         Native.KeepAwake(); // on the main (UI) thread, which lives as long as the agent
 
         // The relay address and agent key are built in (agent/build.ps1); --relay and --key override them.
         var relay = BuildSetting("Shellbridge.Relay");
         var key = BuildSetting("Shellbridge.AgentKey");
         var startNow = false;
+        var idleMinutes = 60;
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--relay" && i + 1 < args.Length) relay = args[++i];
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
             else if (args[i] == "--start") startNow = true;
+            else if (args[i] == "--idle-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var m)) idleMinutes = Math.Clamp(m, 1, 1440);
         }
 
         var info = SystemInfo.Read();
@@ -37,7 +45,7 @@ static class Program
         }
         else
         {
-            Session.Configure(relayUri, key, info);
+            Session.Configure(relayUri, key, info, TimeSpan.FromMinutes(idleMinutes));
             MainWindow.StartRequested = Session.Start;
             MainWindow.EndRequested = () => Session.End(
                 "You ended the session. Remote access is off, and nothing is left running. Press Start session to begin a new one with a new code.",
@@ -67,15 +75,17 @@ static class Session
     static Uri relay = null!;
     static string key = "";
     static SystemInfo info = null!;
+    static TimeSpan idleLimit;
     static CancellationTokenSource? cts;
     static Agent? agent;
     static Shells? ps;
 
-    public static void Configure(Uri relayUri, string agentKey, SystemInfo systemInfo)
+    public static void Configure(Uri relayUri, string agentKey, SystemInfo systemInfo, TimeSpan idle)
     {
         relay = relayUri;
         key = agentKey;
         info = systemInfo;
+        idleLimit = idle;
     }
 
     public static void Start()
@@ -117,7 +127,7 @@ static class Session
                 return;
             }
             ps = shells;
-            agent = a = new Agent(relay, key, shells, info with { PowerShell = main.Host.Version });
+            agent = a = new Agent(relay, key, shells, info with { PowerShell = main.Host.Version }, idleLimit);
         }
         await a.RunAsync(token);
     }
@@ -174,7 +184,7 @@ sealed record SystemInfo(string Host, string User, string Os, bool Elevated, str
 /// One session's connection to the relay: keeps the WebSocket open (reconnecting as needed)
 /// and serves requests, each of which must carry this session's code.
 /// </summary>
-sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
+sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, TimeSpan idleLimit)
 {
     const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -190,6 +200,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
     bool everConnected;
     string? lastProblem;
     volatile bool ended;
+    long lastActivity = Environment.TickCount64;
 
     static string Random(int length) =>
         string.Concat(Enumerable.Range(0, length).Select(_ => CodeAlphabet[RandomNumberGenerator.GetInt32(CodeAlphabet.Length)]));
@@ -208,8 +219,38 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
         return CryptographicOperations.FixedTimeEquals(given, mine);
     }
 
+    /// <summary>The helper did something (a request with the code, or a command or screen action finishing).</summary>
+    void Touch() => Volatile.Write(ref lastActivity, Environment.TickCount64);
+
+    /// <summary>
+    /// Ends the session after idleLimit without activity, counted from the start, so a window
+    /// left open does not keep a working code forever. A running command or screen action counts as activity.
+    /// </summary>
+    async Task WatchIdleAsync(CancellationToken token)
+    {
+        try
+        {
+            while (!ended)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), token);
+                if (shells.List().Any(s => s.Busy) || screenLock.CurrentCount == 0) Touch();
+                if (Environment.TickCount64 - Volatile.Read(ref lastActivity) < idleLimit.TotalMilliseconds) continue;
+                var limit = idleLimit.TotalMinutes >= 120 && idleLimit.TotalMinutes % 60 == 0
+                    ? $"{idleLimit.TotalHours:0} hours" : idleLimit.TotalMinutes == 60 ? "an hour" : $"{idleLimit.TotalMinutes:0} minutes";
+                _ = Task.Run(() => Session.End(
+                    $"The session ended by itself after {limit} without activity. Remote access is off, and nothing is left running. Press Start session to begin a new one with a new code.",
+                    $"Ended after {limit} without activity"));
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
     public async Task RunAsync(CancellationToken token)
     {
+        _ = WatchIdleAsync(token);
         var delay = 1;
         while (!ended && !token.IsCancellationRequested)
         {
@@ -359,6 +400,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
                 });
                 continue;
             }
+            Touch();
 
             switch (type)
             {
@@ -476,6 +518,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
         finally
         {
             shell.Done();
+            Touch();
         }
         if (ended) return;
         var secs = $"{r.DurationMs / 1000.0:0.0} s";
@@ -543,6 +586,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
         finally
         {
             screenLock.Release();
+            Touch();
         }
     }
 
@@ -619,6 +663,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
         finally
         {
             screenLock.Release();
+            Touch();
         }
         await TrySend(w =>
         {

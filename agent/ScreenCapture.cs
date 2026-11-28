@@ -20,6 +20,9 @@ static unsafe class ScreenCapture
 {
     const uint SrcCopy = 0x00CC0020, CaptureBlt = 0x40000000;
 
+    /// <summary>Widest image sent, whatever maxWidth asks for (the relay caps it too), so replies stay well under its message limit.</summary>
+    public const int MaxImageWidth = 4096;
+
     public static (int X, int Y, int Width, int Height) VirtualScreen() =>
         (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
 
@@ -76,7 +79,7 @@ static unsafe class ScreenCapture
             (x, y, w, h) = (m.X, m.Y, m.Width, m.Height);
         }
 
-        var scale = Math.Min(1.0, Math.Max(64, req.MaxWidth) / (double)w);
+        var scale = Math.Min(1.0, Math.Clamp(req.MaxWidth, 64, MaxImageWidth) / (double)w);
         var iw = Math.Max(1, (int)Math.Round(w * scale));
         var ih = Math.Max(1, (int)Math.Round(h * scale));
 

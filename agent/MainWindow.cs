@@ -79,7 +79,7 @@ static unsafe class MainWindow
         "Press Start session when your helper asks for it. You will get a session code to give them; they cannot connect without it, and nothing happens until you start.";
     const string ConnectingText = "Connecting to the server… Your session code will appear here.";
     const string ActiveText =
-        "Give your helper this session code. With it they can see this screen, use the mouse and keyboard, and run commands while the session is on. Everything they do is listed below. Press End session to stop.";
+        "Give your helper this session code. With it they can see this screen, use the mouse and keyboard, and run commands while the session is on. Everything they do is listed below. Press End session to stop; it also ends by itself after an hour without activity.";
 
     /// <summary>Set by Program: what the Start session and End session button does. Run off the UI thread.</summary>
     public static Action? StartRequested, EndRequested;

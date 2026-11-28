@@ -6,7 +6,7 @@ window. Nothing works without that code.
 
   shellbridge.py list                         PCs with a session on (no codes)
   shellbridge.py wait [-t SECONDS]            wait until a PC starts a session
-  shellbridge.py connect CODE                 check the code with the PC and use it from now on
+  shellbridge.py connect CODE                 check the code with the PC
   shellbridge.py exec [-p SHELL] [-t SEC] [CMD]   run CMD (or the script on stdin when CMD is omitted)
   shellbridge.py shells                       the PC's PowerShell sessions: busy or idle, current folder
   shellbridge.py reset [-p SHELL]             restart a PowerShell session (clears its variables)
@@ -31,9 +31,12 @@ PowerShell sessions ("shells") are named and opened on first use: exec runs in `
 -p NAME (or env SHELLBRIDGE_SHELL) picks another. Each has its own variables and folder, and
 commands in different shells run at the same time; at most 8 per PC.
 
-Every session command uses the code from the last `connect`; -c CODE overrides it.
+Every command after `connect` needs the session code: -c CODE, or env SHELLBRIDGE_CODE. Nothing
+remembers a "current" PC, so two helpers (or two AI sessions) on two PCs never mix them up.
 X/Y (and --region) are pixels in the most recent screenshot of that session; add --screen to
-give physical screen coordinates instead.
+give physical screen coordinates instead. Screenshots and their geometry are kept in a private
+per-user folder (%LOCALAPPDATA%\\shellbridge, or ~/.local/state/shellbridge) for a day, and
+deleted at `end`.
 
 Configuration, first match wins:
   --url / --token
@@ -47,17 +50,18 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
 # The relay accepts only an operator CLI of exactly its own version.
-VERSION = '1.4.0'
+VERSION = '1.5.0'
 CONFIG_FILE = Path.home() / '.shellbridge.json'
-STATE_DIR = Path(tempfile.gettempdir()) / 'shellbridge'
-CURRENT = STATE_DIR / 'current.json'
+# Screenshots of someone else's screen: kept per user, never in a shared temp folder, and not for long.
+STATE_DIR = (Path(os.environ['LOCALAPPDATA']) if os.name == 'nt' and os.environ.get('LOCALAPPDATA')
+             else Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state')) / 'shellbridge'
+KEEP_SECONDS = 24 * 3600
 
 
 class ShellbridgeError(Exception):
@@ -144,14 +148,39 @@ class Relay:
 # ---------------------------------------------------------------- state
 
 def current_code(given=None):
-    """The code from -c, else env SHELLBRIDGE_CODE, else the last `connect`."""
+    """The code from -c, else env SHELLBRIDGE_CODE. There is deliberately no remembered "current" code."""
     code = normalize(given or os.environ.get('SHELLBRIDGE_CODE', ''))
-    if not code and CURRENT.exists():
-        code = normalize(json.loads(CURRENT.read_text(encoding='utf-8')).get('code', ''))
     if not code:
-        raise ShellbridgeError('no session code: ask the person at the PC for the code shown in their shellbridge window, '
-                               'then connect with it')
+        raise ShellbridgeError('no session code: pass -c CODE with the code shown in the shellbridge window '
+                               '(or set SHELLBRIDGE_CODE); ask the person at the PC for it if you do not have it')
     return code
+
+
+def state_dir():
+    """The private state folder: created owner-only, and refused if someone else owns it."""
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != 'nt':
+        st = STATE_DIR.lstat()
+        if STATE_DIR.is_symlink() or st.st_uid != os.getuid():
+            raise ShellbridgeError(f'{STATE_DIR} is not a folder owned by you: remove it and try again')
+        if st.st_mode & 0o077:
+            STATE_DIR.chmod(0o700)
+    return STATE_DIR
+
+
+def clean_state(code=None):
+    """Deletes screenshots and geometry older than a day, or all of one session's (at `end`)."""
+    if not STATE_DIR.exists():
+        return
+    cutoff = time.time() - KEEP_SECONDS
+    for f in STATE_DIR.iterdir():
+        if f.suffix not in ('.png', '.json') or not f.is_file():
+            continue
+        try:
+            if (code and f.name.startswith(code)) or f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
 
 
 def state_file(code):
@@ -195,8 +224,6 @@ def connect(relay, code):
     if not code:
         raise ShellbridgeError('give the session code shown in the shellbridge window, e.g. ABC-DEF')
     info = relay.session('connect', code, timeout=30)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    CURRENT.write_text(json.dumps({'code': code}), encoding='utf-8')
     return f'connected to {display(code)}: {describe(info)}'
 
 
@@ -234,14 +261,20 @@ def shot_request(code, region=None, screen=False, monitor=None, max_width=1280):
     return body
 
 
-def save_shot(code, shot, request, output=None):
-    """Writes the PNG, remembers its geometry (for coordinates) and request (for --shot); returns (path, png, summary)."""
+def save_shot(code, shot, request, output=None, keep_file=True):
+    """Remembers the screenshot's geometry (for coordinates) and request (for --shot) and, with keep_file,
+    writes the PNG; returns (path or None, png, summary)."""
     png = base64.b64decode(shot['png'])
     meta = {k: v for k, v in shot.items() if k != 'png'}
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    out = Path(output) if output else STATE_DIR / f'{code}-{datetime.now():%Y%m%d-%H%M%S-%f}.png'
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(png)
+    if not meta.get('width') or not meta.get('imageWidth') or not meta.get('height') or not meta.get('imageHeight'):
+        raise ShellbridgeError('the PC sent a screenshot without its size')
+    state_dir()
+    clean_state()
+    out = None
+    if keep_file or output:
+        out = Path(output) if output else STATE_DIR / f'{code}-{datetime.now():%Y%m%d-%H%M%S-%f}.png'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(png)
     state_file(code).write_text(json.dumps({**meta, 'request': request}), encoding='utf-8')
     scale = meta['imageWidth'] / meta['width']
     lines = [f"image {meta['imageWidth']}x{meta['imageHeight']} = screen {meta['width']}x{meta['height']} at {meta['x']},{meta['y']}"
@@ -260,10 +293,10 @@ def save_shot(code, shot, request, output=None):
     return out, png, '\n'.join(lines)
 
 
-def screenshot(relay, code, region=None, screen=False, monitor=None, max_width=1280, output=None):
+def screenshot(relay, code, region=None, screen=False, monitor=None, max_width=1280, output=None, keep_file=True):
     request = shot_request(code, region, screen, monitor, max_width)
     shot = relay.session('screenshot', code, request, timeout=90)
-    return save_shot(code, shot, request, output)
+    return save_shot(code, shot, request, output, keep_file)
 
 
 def parse_action(code, spec, screen=False):
@@ -308,7 +341,7 @@ def parse_action(code, spec, screen=False):
                            'scroll X Y AMOUNT [horizontal], type TEXT, key COMBO or wait MS')
 
 
-def act(relay, code, specs, shot=False, screen=False, output=None):
+def act(relay, code, specs, shot=False, screen=False, output=None, keep_file=True):
     """Runs actions in one request; with shot, also returns a screenshot of the same view as the last one.
     Returns (lines, shot tuple or None, ok)."""
     parsed = [parse_action(code, s, screen) for s in specs]
@@ -325,7 +358,7 @@ def act(relay, code, specs, shot=False, screen=False, output=None):
         lines.append(f"stopped: {r['error']}")
     shot_out = None
     if r.get('shot'):
-        shot_out = save_shot(code, r['shot'], request, output)
+        shot_out = save_shot(code, r['shot'], request, output, keep_file)
     elif r.get('shotError'):
         lines.append(f"no screenshot: {r['shotError']}")
     return lines, shot_out, bool(r.get('ok'))
@@ -346,8 +379,7 @@ def shells_text(relay, code):
 
 def end(relay, code):
     note = relay.session('end', code, timeout=30).get('note', '')
-    if CURRENT.exists() and normalize(json.loads(CURRENT.read_text(encoding='utf-8')).get('code', '')) == code:
-        CURRENT.unlink()
+    clean_state(code)
     return note
 
 
@@ -377,7 +409,7 @@ def main():
     def add(name, session=True, screen=False, shot=False):
         sp = sub.add_parser(name)
         if session:
-            sp.add_argument('-c', '--code', help='session code (default: the one from the last connect)')
+            sp.add_argument('-c', '--code', help='session code from the shellbridge window (or env SHELLBRIDGE_CODE)')
         if screen:
             sp.add_argument('--screen', action='store_true', help='coordinates are physical screen pixels')
         if shot:

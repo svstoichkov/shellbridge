@@ -122,6 +122,10 @@ sealed class PowerShellHost : IDisposable
         if (await Task.WhenAny(connect, p.WaitForExitAsync()) != connect)
             throw new InvalidOperationException("powershell.exe exited while starting. " + TakeStray());
         await connect;
+        // The pipe admits any process of this user, also a non-elevated one when the agent is
+        // elevated, and its name can be listed: talk only to the PowerShell we started.
+        if (!Native.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var client) || client != (uint)p.Id)
+            throw new InvalidOperationException("another program connected to PowerShell's private pipe, so PowerShell was stopped.");
 
         reader = new StreamReader(pipe, Utf8, false, 65536, leaveOpen: true);
         writer = new StreamWriter(pipe, Utf8, 65536, leaveOpen: true) { AutoFlush = true, NewLine = "\n" };

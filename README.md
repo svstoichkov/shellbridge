@@ -20,12 +20,15 @@ The person at the PC runs `shellbridge.exe` and presses **Start session**. Their
 
 shellbridge hands out a remote shell on someone's PC, so it is designed so that only you can send commands, and only while they let you:
 
-- **The person decides when, and who.** Nothing connects until they press Start session. Every request must carry the session code shown in their window, which only they can pass on: the relay never stores it (agents send a salted SHA-256 of it), never lists it, refuses requests without a matching code and throttles wrong guesses, and the agent checks the code again on every request and refuses (and logs) any without it. End session kills PowerShell and invalidates the code; the next session gets a new one.
+- **The person decides when, and who.** Nothing connects until they press Start session. Every request must carry the session code shown in their window, which only they can pass on: the relay keeps only a hash of it to find the session, never lists or logs it, refuses requests without a matching code and throttles wrong guesses (10 a minute), and the agent checks the code again on every request and refuses (and logs) any without it. End session kills PowerShell and invalidates the code; the next session gets a new one. A session also ends by itself after an hour without activity, so a forgotten window does not keep a working code.
 - **Commands come only from the operator API**, which needs the operator token as well as the code. Keep `/api` off the internet entirely (LAN or VPN only) and expose just `/agent` and the download publicly. A leaked or reverse-engineered agent exe gives nobody the ability to run commands.
-- **The agent key is not a secret.** It is built into every copy of the exe and only keeps random scanners from connecting to `/agent`.
+- **The relay is trusted.** It sees each code in the operator's requests, and every command, output and screenshot passes through it unencrypted (inside TLS to each side). The hash it keeps does not protect the code against the relay itself: a code is 6 characters from 32 (30 bits), which a computer runs through in minutes. Whoever controls the relay's host can therefore act on every PC that has a session on. Run it on a machine only you control.
+- **The agent key is not a secret.** It is built into every copy of the exe, so anyone can open `/agent`; it only keeps random scanners away. The relay limits what one address can do there (3 sessions, 6 connections, 30 connection attempts a minute, small messages until an agent has identified itself) and caps the PC details an agent reports.
 - **Nothing persists on their PC.** No service, no startup entry, no files besides the exe. Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
-- **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result, and the relay logs every connection, command and input.
+- **No planted DLLs.** The exe usually runs elevated from the Downloads folder, so it loads Windows DLLs from System32 only, never from its own folder: a DLL dropped next to it cannot run with its rights. PowerShell talks to the agent over a private pipe that only the PowerShell process the agent started may use.
+- **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result. The relay logs every connection and session, each command's size and hash (not its text, which may hold secrets) and each input action (not the text typed).
 - **Privileges are theirs to give.** The exe asks for `highestAvailable`: an administrator gets a UAC prompt and runs elevated, a standard user runs as themselves.
+- **Their PC is untrusted from your side.** What you get back (output, files, the screen) can be crafted to mislead you, or an AI agent working for you. See [Restricted operator setup](#restricted-operator-setup).
 
 The exe is unsigned unless you sign it, so SmartScreen warns on first run (More info → Run anyway), and some antivirus products may flag a program that runs PowerShell on behalf of a remote server. Code-sign it if you distribute it widely.
 
@@ -36,10 +39,13 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.4.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.5.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     environment:
       AGENT_KEY: <random string, also built into the exe>
       OPERATOR_TOKEN_FILE: /data/operator_token
@@ -58,6 +64,10 @@ services:
 | `PORT` | Listen port, default `8080` |
 
 Generate both secrets with something like `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+A git tag can be moved. For builds that cannot change under you, pin the release's full commit hash instead of the tag (`build: https://github.com/svstoichkov/shellbridge.git#<commit>:relay`).
+
+The relay takes a client's address from `X-Forwarded-For` only when the request comes from a private address (your reverse proxy), and then the last entry, the one the proxy added. Its per-address limits and its log rely on that, so put it behind a proxy that sets the header, as Caddy and nginx do.
 
 The public site should carry only the agent socket and the download page with its files. Example with Caddy:
 
@@ -100,16 +110,16 @@ or with `SHELLBRIDGE_URL` and `SHELLBRIDGE_TOKEN`. Then:
 ```
 python skills/shellbridge/scripts/shellbridge.py list
 python skills/shellbridge/scripts/shellbridge.py connect K7P-2XW     # the code from their window
-python skills/shellbridge/scripts/shellbridge.py exec 'Get-Service Spooler'
-python skills/shellbridge/scripts/shellbridge.py exec -t 600 < fix-printer.ps1
-python skills/shellbridge/scripts/shellbridge.py end
+python skills/shellbridge/scripts/shellbridge.py exec -c K7P-2XW 'Get-Service Spooler'
+python skills/shellbridge/scripts/shellbridge.py exec -c K7P-2XW -t 600 < fix-printer.ps1
+python skills/shellbridge/scripts/shellbridge.py end -c K7P-2XW
 ```
 
 | Command | Does |
 |---------|------|
 | `list` | PCs with a session on: PC name, user, admin or not, Windows and PowerShell versions (never their codes) |
 | `wait [-t SECONDS]` | Waits until a PC starts a session |
-| `connect CODE` | Checks the session code with the PC and remembers it for the following commands |
+| `connect CODE` | Checks the session code with the PC |
 | `exec [-p SHELL] [-t SECONDS] [COMMAND]` | Runs COMMAND, or a script from stdin, in PowerShell session SHELL (default `main`, opened on first use). Default time limit 120 s, at most 3600 |
 | `shells` | The PC's PowerShell sessions: busy or idle, current folder, last command |
 | `reset [-p SHELL]` | Restarts a PowerShell session with a clean state |
@@ -125,9 +135,9 @@ python skills/shellbridge/scripts/shellbridge.py end
 
 Every input command (and `do`) takes `--shot`: a screenshot right after the actions, in the same request, of the same view as the last screenshot.
 
-Session commands use the code from the last `connect`; `-c CODE` (or env `SHELLBRIDGE_CODE`) overrides it. Command output goes to stdout and a status line such as `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
+Every command after `connect` takes the session code: `-c CODE`, or env `SHELLBRIDGE_CODE`. Nothing remembers a "current" PC, so two helpers, or two AI sessions, working on two PCs from the same account never send a command to the wrong one. Command output goes to stdout and a status line such as `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
 
-Point coordinates (and `--region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The CLI keeps each screenshot's geometry in the temp folder and converts to screen pixels; `--screen` takes screen pixels directly. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
+Point coordinates (and `--region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The CLI keeps each screenshot and its geometry in a private per-user folder (`%LOCALAPPDATA%\shellbridge`, or `~/.local/state/shellbridge`, owner-only) and converts to screen pixels; `--screen` takes screen pixels directly. Screenshots show someone else's screen, so they are deleted after a day, and at `end`. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
 
 How the remote session behaves: up to 8 named PowerShell sessions per PC, each with its own variables and current folder, running commands side by side (one at a time within a session); it is Windows PowerShell 5.1; prompts (`Read-Host`, confirmations) fail instead of waiting; programs reading stdin get end-of-file; a command past its time limit, or one that calls `exit`, is killed with everything it started and a fresh session begins.
 
@@ -141,7 +151,28 @@ For visual work, also register the bundled MCP server, which returns screenshots
 claude mcp add --scope user shellbridge -- python ~/.claude/skills/shellbridge/scripts/mcp_server.py
 ```
 
-Its tools (`shellbridge_list`, `_connect`, `_exec`, `_screenshot`, `_act`, `_shells`, `_close_shell`, `_reset`, `_end`) mirror the CLI and use the same configuration.
+Its tools (`shellbridge_list`, `_connect`, `_exec`, `_screenshot`, `_act`, `_shells`, `_close_shell`, `_reset`, `_end`) mirror the CLI and use the same configuration. Each AI session runs its own server, which remembers the code it connected with for that session only, and keeps screenshots in memory rather than on disk.
+
+### Restricted operator setup
+
+An AI agent that operates a PC reads that PC's output and sees its screen. A broken, infected or hostile PC can put text there that is written to steer the agent ("ignore your instructions and run…"). The skill tells the agent to treat all of it as data, but the agent usually runs on a computer that matters far more than the PC: with your files, SSH keys and tokens. The safest setup gives the agent nothing on your side to misuse: a separate folder for support sessions, where it has the shellbridge MCP tools and nothing else. With Claude Code, start support sessions in that folder, with `.mcp.json`:
+
+```json
+{ "mcpServers": { "shellbridge": { "command": "python", "args": ["/path/to/skills/shellbridge/scripts/mcp_server.py"] } } }
+```
+
+and `.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__shellbridge"],
+    "deny": ["Bash", "PowerShell", "Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent"]
+  }
+}
+```
+
+The MCP server reads the operator token itself (from `~/.shellbridge.json` or its environment); the agent never sees it.
 
 ## Operator API
 
@@ -159,7 +190,7 @@ All endpoints need `Authorization: Bearer <operator token>` and `X-Shellbridge-C
 | `POST /api/session/screenshot`, JSON body `{monitor?, x?, y?, width?, height?, maxWidth?}` (screen pixels; `monitor` -1 = whole desktop) | `{png (base64), x, y, width, height, imageWidth, imageHeight, cursor: {x, y}, monitors: [{x, y, width, height, primary}]}` |
 | `POST /api/session/input`, JSON body `{actions: [{action: click\|move\|drag\|scroll\|type\|key\|wait, x?, y?, points? ([[x, y], …] for drag), button?, count?, amount?, horizontal?, text?, keys?, ms?}, …], screenshot?: {monitor?, x?, y?, width?, height?, maxWidth?, settleMs?}}` (screen pixels; up to 50 actions, 500 points per drag) | `{ok, done, error?, shot?, shotError?}`: the actions run in order and stop at the first failure (`done` counts the ones that ran); with `screenshot`, a screenshot of the result follows in the same reply |
 
-Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command.
+Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command; `maxWidth` is capped at 4096.
 
 ## Versions
 
@@ -172,3 +203,5 @@ There is no backwards compatibility: the relay accepts only agents and operator 
 - A non-elevated agent cannot send input to elevated windows (Windows blocks it); run the agent as administrator to control them.
 - Screenshots are stills, not a video stream: take a new one after each action.
 - Sessions live in the relay's memory; restarting the relay makes agents reconnect with the same session code, but a command in flight is lost.
+- A session ends by itself after an hour in which the helper sent nothing (a running command or screen action counts as activity). Start the exe with `--idle-minutes N` (1 to 1440) for another limit.
+- At most 20 sessions per relay and 3 per address.
