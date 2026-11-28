@@ -2,7 +2,7 @@
 
 Remote support for Windows PCs, built for AI agents: PowerShell, screenshots, mouse and keyboard.
 
-The person at the PC runs `shellbridge.exe`. While its window is open, you (or your AI agent) can run PowerShell commands on that PC, see its screen and use its mouse and keyboard, from anywhere. When they close the window, access ends. Nothing is installed, no ports are opened on their side, and every command, screenshot, click and keystroke is listed in their window as it happens.
+The person at the PC runs `shellbridge.exe` and presses **Start session**. Their window shows a session code, which they give you; with it, you (or your AI agent) can run PowerShell commands on that PC, see its screen and use its mouse and keyboard, from anywhere. When they press **End session** or close the window, access ends and the code stops working. Nothing is installed, no ports are opened on their side, and every command, screenshot, click and keystroke is listed in their window as it happens.
 
 ```
  their PC                                your server                      you / your agent
@@ -12,7 +12,7 @@ The person at the PC runs `shellbridge.exe`. While its window is open, you (or y
 └────────────────────┘                  └─────────────────────┘  token   └─────────────────────┘
 ```
 
-- **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window shows the session code, the connection status and an activity list of everything the helper does, with an End session button. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started.
+- **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started.
 - **Relay** (`relay/`): a small Node service. Agents connect to `/agent`; you send commands to `/api`, protected by an operator token. It also serves the agent exe for download.
 - **CLI and AI skill** (`skills/shellbridge/`): `scripts/shellbridge.py` lists connected PCs and runs commands; `SKILL.md` teaches AI agents (Claude Code and others that read Agent Skills) how to use it safely.
 
@@ -20,7 +20,8 @@ The person at the PC runs `shellbridge.exe`. While its window is open, you (or y
 
 shellbridge hands out a remote shell on someone's PC, so it is designed so that only you can send commands, and only while they let you:
 
-- **Commands come only from the operator API**, which needs the operator token. Keep `/api` off the internet entirely (LAN or VPN only) and expose just `/agent` and the download publicly. A leaked or reverse-engineered agent exe gives nobody the ability to run commands.
+- **The person decides when, and who.** Nothing connects until they press Start session. Every request must carry the session code shown in their window, which only they can pass on: the relay never stores it (agents send a salted SHA-256 of it), never lists it, refuses requests without a matching code and throttles wrong guesses, and the agent checks the code again on every request and refuses (and logs) any without it. End session kills PowerShell and invalidates the code; the next session gets a new one.
+- **Commands come only from the operator API**, which needs the operator token as well as the code. Keep `/api` off the internet entirely (LAN or VPN only) and expose just `/agent` and the download publicly. A leaked or reverse-engineered agent exe gives nobody the ability to run commands.
 - **The agent key is not a secret.** It is built into every copy of the exe and only keeps random scanners from connecting to `/agent`.
 - **Nothing persists on their PC.** No service, no startup entry, no files besides the exe. Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
 - **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result, and the relay logs every connection, command and input.
@@ -35,7 +36,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.1.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.2.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -98,6 +99,7 @@ or with `SHELLBRIDGE_URL` and `SHELLBRIDGE_TOKEN`. Then:
 
 ```
 python skills/shellbridge/scripts/shellbridge.py list
+python skills/shellbridge/scripts/shellbridge.py connect K7P-2XW     # the code from their window
 python skills/shellbridge/scripts/shellbridge.py exec 'Get-Service Spooler'
 python skills/shellbridge/scripts/shellbridge.py exec -t 600 < fix-printer.ps1
 python skills/shellbridge/scripts/shellbridge.py end
@@ -105,11 +107,12 @@ python skills/shellbridge/scripts/shellbridge.py end
 
 | Command | Does |
 |---------|------|
-| `list` | Connected PCs: session code, PC name, user, admin or not, Windows and PowerShell versions |
-| `wait [-t SECONDS]` | Waits until a PC connects |
-| `exec [-s ID] [-t SECONDS] [COMMAND]` | Runs COMMAND, or a script from stdin. Default time limit 120 s, at most 3600 |
-| `reset [-s ID]` | Starts a fresh PowerShell session |
-| `end [-s ID]` | Ends the session; the agent disconnects and does not reconnect |
+| `list` | PCs with a session on: PC name, user, admin or not, Windows and PowerShell versions (never their codes) |
+| `wait [-t SECONDS]` | Waits until a PC starts a session |
+| `connect CODE` | Checks the session code with the PC and remembers it for the following commands |
+| `exec [-t SECONDS] [COMMAND]` | Runs COMMAND, or a script from stdin. Default time limit 120 s, at most 3600 |
+| `reset` | Starts a fresh PowerShell session |
+| `end` | Ends the session on the PC: PowerShell stops, the code stops working, the window stays open |
 | `screenshot [-o FILE] [--monitor N\|all] [--region X Y W H] [--max-width PX]` | Saves a PNG of the primary monitor (scaled to 1280 px wide by default), another monitor, the whole desktop or a zoomed region, and prints its path and geometry |
 | `click X Y [--double] [--right\|--middle]` | Clicks at a point |
 | `move X Y`, `drag X1 Y1 X2 Y2` | Moves the pointer; drags with the left button |
@@ -117,7 +120,7 @@ python skills/shellbridge/scripts/shellbridge.py end
 | `type TEXT` | Types text into the focused control (or text from stdin); new lines are sent as Enter |
 | `key COMBO` | Presses a key or combination: `enter`, `esc`, `ctrl+s`, `alt+f4`, `win+r`, `ctrl+shift+esc`, `f5`… |
 
-`-s` can be left out while one PC is connected. Command output goes to stdout and a status line such as `[errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
+Session commands use the code from the last `connect`; `-c CODE` (or env `SHELLBRIDGE_CODE`) overrides it. Command output goes to stdout and a status line such as `[errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
 
 Point coordinates (and `--region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The CLI keeps each screenshot's geometry in the temp folder and converts to screen pixels; `--screen` takes screen pixels directly. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
 
@@ -129,18 +132,19 @@ How the remote session behaves: it is Windows PowerShell 5.1; prompts (`Read-Hos
 
 ## Operator API
 
-All endpoints need `Authorization: Bearer <operator token>`.
+All endpoints need `Authorization: Bearer <operator token>`. Everything under `/api/session/` also needs `X-Shellbridge-Code: <session code>`, which selects the PC; without a matching code it answers 403, and after 10 wrong codes in a minute, 429.
 
 | Request | Response |
 |---------|----------|
-| `GET /api/sessions` | `[{id, host, user, os, elevated, ps, agent, ip, connectedAt, lastSeen, busy}]` |
-| `POST /api/sessions/{id}/exec?timeout=120`, body: script as `text/plain` | `{output, hadErrors, exitCode, durationMs, timedOut, truncated, note}`; 409 while another command runs |
-| `POST /api/sessions/{id}/reset` | `{note}` |
-| `POST /api/sessions/{id}/end` | `{note}` |
-| `POST /api/sessions/{id}/screenshot`, JSON body `{monitor?, x?, y?, width?, height?, maxWidth?}` (screen pixels; `monitor` -1 = whole desktop) | `{png (base64), x, y, width, height, imageWidth, imageHeight, cursor: {x, y}, monitors: [{x, y, width, height, primary}]}` |
-| `POST /api/sessions/{id}/input`, JSON body `{action: click\|move\|drag\|scroll\|type\|key, x?, y?, x2?, y2?, button?, count?, amount?, horizontal?, text?, keys?}` (screen pixels) | `{ok: true}`; 422 with `{error}` when Windows refuses it |
+| `GET /api/sessions` | PCs with a session on, without codes: `[{host, user, os, elevated, ps, agent, caps, ip, connectedAt, lastSeen, busy}]` |
+| `POST /api/session/connect` | Has the agent confirm the code; the session's info as above |
+| `POST /api/session/exec?timeout=120`, body: script as `text/plain` | `{output, hadErrors, exitCode, durationMs, timedOut, truncated, note}`; 409 while another command runs |
+| `POST /api/session/reset` | `{note}` |
+| `POST /api/session/end` | `{note}`; the agent ends the session and its window returns to Start session |
+| `POST /api/session/screenshot`, JSON body `{monitor?, x?, y?, width?, height?, maxWidth?}` (screen pixels; `monitor` -1 = whole desktop) | `{png (base64), x, y, width, height, imageWidth, imageHeight, cursor: {x, y}, monitors: [{x, y, width, height, primary}]}` |
+| `POST /api/session/input`, JSON body `{action: click\|move\|drag\|scroll\|type\|key, x?, y?, x2?, y2?, button?, count?, amount?, horizontal?, text?, keys?}` (screen pixels) | `{ok: true}`; 422 with `{error}` when Windows refuses it |
 
-Session ids are six characters, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command. Sessions also list the agent's `caps` (`exec`, `screen`, `input`); agents before 1.1 can only run commands.
+Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command. `caps` lists what the agent can do (`exec`, `screen`, `input`, and `code` when it checks codes itself). Agents before 1.1 can only run commands; agents before 1.2 have no Start session button, and their code is the session id they show.
 
 ## Limits
 

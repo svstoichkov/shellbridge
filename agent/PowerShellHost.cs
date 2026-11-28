@@ -79,11 +79,14 @@ sealed class PowerShellHost : IDisposable
     StreamReader? reader;
     StreamWriter? writer;
     long nextId;
+    volatile bool disposed;
 
     public string Version { get; private set; } = "";
 
     public async Task StartAsync()
     {
+        // A disposed host belongs to an ended session and must not come back.
+        ObjectDisposedException.ThrowIf(disposed, this);
         var name = "shellbridge-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
         pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
@@ -215,7 +218,11 @@ sealed class PowerShellHost : IDisposable
         }
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        disposed = true;
+        Stop();
+    }
 
     void Stop()
     {

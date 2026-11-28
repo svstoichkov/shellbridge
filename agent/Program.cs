@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -10,7 +11,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.2.0";
 
     static int Main(string[] args)
     {
@@ -19,18 +20,30 @@ static class Program
         // The relay address and agent key are built in (agent/build.ps1); --relay and --key override them.
         var relay = BuildSetting("Shellbridge.Relay");
         var key = BuildSetting("Shellbridge.AgentKey");
+        var startNow = false;
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--relay" && i + 1 < args.Length) relay = args[++i];
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
+            else if (args[i] == "--start") startNow = true;
         }
 
         var info = SystemInfo.Read();
         MainWindow.Create(info);
         if (!Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) || relayUri.Scheme is not ("wss" or "ws") || string.IsNullOrWhiteSpace(key))
+        {
             Ui.Fail("Not configured", "No relay is configured. Build with agent/build.ps1 -Relay wss://… -AgentKey …, or run with --relay wss://… --key ….");
+            Ui.DisableStart();
+        }
         else
-            _ = Task.Run(() => RunAsync(relayUri, key, info));
+        {
+            Session.Configure(relayUri, key, info);
+            MainWindow.StartRequested = Session.Start;
+            MainWindow.EndRequested = () => Session.End(
+                "You ended the session. Remote access is off, and nothing is left running. Press Start session to begin a new one with a new code.",
+                "You ended the session");
+            if (startNow) Session.Start();
+        }
 
         var code = MainWindow.Run();
         // Closing the window ends access: exiting closes the job that holds PowerShell.
@@ -38,25 +51,92 @@ static class Program
         return code;
     }
 
-    static async Task RunAsync(Uri relay, string key, SystemInfo info)
-    {
-        Ui.Status(UiState.Busy, "Starting…");
-        var ps = new PowerShellHost();
-        try
-        {
-            await ps.StartAsync();
-        }
-        catch (Exception e)
-        {
-            Ui.Fail("PowerShell could not start", e.Message);
-            return;
-        }
-        await new Agent(relay, key, ps, info with { PowerShell = ps.Version }).RunAsync();
-    }
-
     static string BuildSetting(string name) =>
         typeof(Program).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(a => a.Key == name)?.Value ?? "";
+}
+
+/// <summary>
+/// One support session at a time. Start creates a new session code and PowerShell and
+/// connects to the relay; End disconnects and kills PowerShell and everything it started.
+/// The window stays open either way.
+/// </summary>
+static class Session
+{
+    static readonly object Gate = new();
+    static Uri relay = null!;
+    static string key = "";
+    static SystemInfo info = null!;
+    static CancellationTokenSource? cts;
+    static Agent? agent;
+    static PowerShellHost? ps;
+
+    public static void Configure(Uri relayUri, string agentKey, SystemInfo systemInfo)
+    {
+        relay = relayUri;
+        key = agentKey;
+        info = systemInfo;
+    }
+
+    public static void Start()
+    {
+        lock (Gate)
+        {
+            if (cts is not null) return;
+            cts = new CancellationTokenSource();
+            var token = cts.Token;
+            Ui.Starting();
+            Ui.Activity("Session started", "");
+            _ = Task.Run(() => RunAsync(token));
+        }
+    }
+
+    static async Task RunAsync(CancellationToken token)
+    {
+        var host = new PowerShellHost();
+        try
+        {
+            await host.StartAsync();
+        }
+        catch (Exception e)
+        {
+            host.Dispose();
+            if (token.IsCancellationRequested) return;
+            End("PowerShell could not start, so the session did not begin: " + e.Message, "PowerShell could not start", UiState.Error, "Could not start");
+            return;
+        }
+
+        Agent a;
+        lock (Gate)
+        {
+            if (token.IsCancellationRequested)
+            {
+                host.Dispose(); // ended while starting
+                return;
+            }
+            ps = host;
+            agent = a = new Agent(relay, key, host, info with { PowerShell = host.Version });
+        }
+        await a.RunAsync(token);
+    }
+
+    public static void End(string message, string activity, UiState state = UiState.Ended, string status = "Session ended")
+    {
+        CancellationTokenSource? c;
+        Agent? a;
+        PowerShellHost? p;
+        lock (Gate)
+        {
+            if (cts is null) return;
+            (c, a, p) = (cts, agent, ps);
+            (cts, agent, ps) = (null, null, null);
+        }
+        a?.Close();
+        c.Cancel();
+        p?.Dispose(); // kills PowerShell and everything it started
+        Ui.Activity(activity, "");
+        Ui.Idle(state, status, message);
+    }
 }
 
 sealed record SystemInfo(string Host, string User, string Os, bool Elevated, string PowerShell)
@@ -88,31 +168,48 @@ sealed record SystemInfo(string Host, string User, string Os, bool Elevated, str
     }
 }
 
-/// <summary>Keeps one WebSocket to the relay open (reconnecting as needed) and serves its requests.</summary>
+/// <summary>
+/// One session's connection to the relay: keeps the WebSocket open (reconnecting as needed)
+/// and serves requests, each of which must carry this session's code.
+/// </summary>
 sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo info)
 {
-    const string SidAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
     static readonly JsonWriterOptions WriterOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
     readonly SemaphoreSlim sendLock = new(1, 1);
     readonly SemaphoreSlim screenLock = new(1, 1);
-    string sid = NewSid();
+    // The routing id is random and never shown; the code is what the person reads out.
+    string sid = Random(16);
+    readonly string code = Random(6);
     ClientWebSocket? ws;
     bool everConnected;
     string? lastProblem;
     volatile bool ended;
 
-    static string NewSid() =>
-        string.Concat(Enumerable.Range(0, 6).Select(_ => SidAlphabet[RandomNumberGenerator.GetInt32(SidAlphabet.Length)]));
+    static string Random(int length) =>
+        string.Concat(Enumerable.Range(0, length).Select(_ => CodeAlphabet[RandomNumberGenerator.GetInt32(CodeAlphabet.Length)]));
 
     static string Display(string s) => s.Length == 6 ? $"{s[..3]}-{s[3..]}" : s;
 
-    public async Task RunAsync()
+    static string Normalize(string? s) => new((s ?? "").ToUpperInvariant().Where(char.IsAsciiLetterOrDigit).ToArray());
+
+    string CodeHash => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{sid}:{code}"))).ToLowerInvariant();
+
+    bool CodeMatches(JsonElement m)
+    {
+        if (!m.TryGetProperty("code", out var c) || c.ValueKind != JsonValueKind.String) return false;
+        var given = SHA256.HashData(Encoding.UTF8.GetBytes(Normalize(c.GetString())));
+        var mine = SHA256.HashData(Encoding.UTF8.GetBytes(code));
+        return CryptographicOperations.FixedTimeEquals(given, mine);
+    }
+
+    public async Task RunAsync(CancellationToken token)
     {
         var delay = 1;
-        while (!ended)
+        while (!ended && !token.IsCancellationRequested)
         {
             using var socket = new ClientWebSocket();
             socket.Options.SetRequestHeader("X-Shellbridge-Key", agentKey);
@@ -122,36 +219,61 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
             Ui.Status(UiState.Busy, everConnected ? "Reconnecting…" : "Connecting…");
             try
             {
-                using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(token))
+                {
+                    cts.CancelAfter(TimeSpan.FromSeconds(15));
                     await socket.ConnectAsync(relay, cts.Token);
+                }
                 await SendHello();
-                welcomed = await ReceiveLoop(socket);
+                welcomed = await ReceiveLoop(socket, token);
             }
-            catch (Exception e) when (!ended)
+            catch (Exception) when (ended || token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e)
             {
                 var problem = Describe(e);
                 Ui.Status(UiState.Warn, "Can't reach the server, retrying…");
                 if (problem != lastProblem) Ui.Activity("Can't reach the server: " + problem, "retrying");
                 lastProblem = problem;
             }
-            if (ended) break;
+            if (ended || token.IsCancellationRequested) return;
             if (welcomed)
             {
                 delay = 1;
                 Ui.Status(UiState.Warn, "Connection lost, reconnecting…");
                 Ui.Activity("Connection lost", "reconnecting");
             }
-            await Task.Delay(TimeSpan.FromSeconds(delay));
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(delay), token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
             delay = Math.Min(delay * 2, 30);
         }
+    }
+
+    /// <summary>Stops serving requests and starts a polite close; the caller cancels the token.</summary>
+    public void Close()
+    {
+        ended = true;
+        var socket = ws;
+        if (socket?.State == WebSocketState.Open)
+            _ = socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "session ended", CancellationToken.None)
+                .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
     }
 
     Task SendHello() => Send(w =>
     {
         w.WriteString("t", "hello");
-        w.WriteNumber("v", 1);
+        w.WriteNumber("v", 2);
         w.WriteString("sid", sid);
         w.WriteString("secret", secret);
+        w.WriteString("codeHash", CodeHash);
         w.WriteString("host", info.Host);
         w.WriteString("user", info.User);
         w.WriteString("os", info.Os);
@@ -159,67 +281,108 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         w.WriteString("ps", info.PowerShell);
         w.WriteString("agent", Program.Version);
         w.WriteStartArray("caps");
-        w.WriteStringValue("exec");
-        w.WriteStringValue("screen");
-        w.WriteStringValue("input");
+        foreach (var cap in new[] { "exec", "screen", "input", "code" }) w.WriteStringValue(cap);
         w.WriteEndArray();
     });
 
     /// <summary>Reads messages until the socket closes; returns whether the relay welcomed us.</summary>
-    async Task<bool> ReceiveLoop(ClientWebSocket socket)
+    async Task<bool> ReceiveLoop(ClientWebSocket socket, CancellationToken token)
     {
         var welcomed = false;
         var buffer = new byte[64 * 1024];
         using var message = new MemoryStream();
-        while (socket.State == WebSocketState.Open)
+        while (socket.State == WebSocketState.Open && !ended)
         {
             message.SetLength(0);
             ValueWebSocketReceiveResult r;
             do
             {
-                r = await socket.ReceiveAsync(buffer.AsMemory(), CancellationToken.None);
+                r = await socket.ReceiveAsync(buffer.AsMemory(), token);
                 if (r.MessageType == WebSocketMessageType.Close) return welcomed;
                 message.Write(buffer, 0, r.Count);
             } while (!r.EndOfMessage);
-            if (r.MessageType != WebSocketMessageType.Text) continue;
+            if (r.MessageType != WebSocketMessageType.Text || ended) continue;
 
             using var doc = JsonDocument.Parse(message.ToArray());
             var m = doc.RootElement;
             var type = m.TryGetProperty("t", out var t) ? t.GetString() : null;
             var id = m.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+
+            if (type == "welcome")
+            {
+                welcomed = true;
+                lastProblem = null;
+                if (!everConnected)
+                {
+                    Ui.Session(Display(code));
+                    Ui.Activity("Connected, waiting for your helper", "");
+                }
+                else
+                {
+                    Ui.Status(UiState.Ok, "Connected");
+                    Ui.Activity("Reconnected", "");
+                }
+                everConnected = true;
+                continue;
+            }
+            if (type == "error")
+            {
+                var errorCode = m.TryGetProperty("code", out var c) ? c.GetString() : null;
+                if (errorCode == "sid_taken") sid = Random(16);
+                else Ui.Fail("Refused by the server", "The server refused the connection: " + (m.TryGetProperty("message", out var msg) ? msg.GetString() : errorCode));
+                continue;
+            }
+            if (id is null || type is null) continue;
+
+            // Every request must carry this session's code; the relay checks it too.
+            if (!CodeMatches(m))
+            {
+                Ui.Activity($"Refused a request ({type}) without this session's code", "refused");
+                await TrySend(w =>
+                {
+                    w.WriteString("t", "denied");
+                    w.WriteString("id", id);
+                    w.WriteString("error", "refused by the PC: the request did not carry this session's code");
+                });
+                continue;
+            }
+
             switch (type)
             {
-                case "welcome":
-                    welcomed = true;
-                    lastProblem = null;
-                    sid = m.GetProperty("sid").GetString() ?? sid;
-                    Ui.Session(Display(sid));
-                    Ui.Activity(everConnected ? "Reconnected" : "Connected to the server", "");
-                    everConnected = true;
+                case "verify":
+                    Ui.Status(UiState.Ok, "Your helper is connected");
+                    Ui.Activity("Your helper connected with the session code", "");
+                    await TrySend(w =>
+                    {
+                        w.WriteString("t", "verified");
+                        w.WriteString("id", id);
+                    });
                     break;
-                case "error":
-                    var code = m.TryGetProperty("code", out var c) ? c.GetString() : null;
-                    if (code == "sid_taken") sid = NewSid();
-                    else Ui.Fail("Refused by the server", "The server refused the connection: " + (m.TryGetProperty("message", out var msg) ? msg.GetString() : code));
-                    break;
-                case "exec" when id is not null:
+                case "exec":
                     var cmd = m.GetProperty("cmd").GetString() ?? "";
                     var timeout = Int(m, "timeout") ?? 120;
                     _ = Task.Run(() => Exec(id, cmd, timeout));
                     break;
-                case "reset" when id is not null:
+                case "reset":
                     _ = Task.Run(() => Reset(id));
                     break;
-                case "screenshot" when id is not null:
+                case "screenshot":
                     var req = new CaptureRequest(Int(m, "monitor"), Int(m, "x"), Int(m, "y"), Int(m, "width"), Int(m, "height"), Int(m, "maxWidth") ?? 1280);
                     _ = Task.Run(() => Screenshot(id, req));
                     break;
-                case "input" when id is not null:
+                case "input":
                     var action = m.Clone();
                     _ = Task.Run(() => Input(id, action));
                     break;
                 case "end":
-                    await End(id, socket);
+                    await TrySend(w =>
+                    {
+                        w.WriteString("t", "end_ack");
+                        w.WriteString("id", id);
+                    });
+                    _ = Task.Run(() => Session.End(
+                        "Your helper ended the session. Remote access is off, and nothing is left running. Press Start session to begin a new one with a new code.",
+                        "Your helper ended the session"));
                     return welcomed;
             }
         }
@@ -230,6 +393,7 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
     {
         var row = Ui.Activity("> " + cmd, "running…");
         var r = await ps.ExecAsync(cmd, timeout);
+        if (ended) return;
         var secs = $"{r.DurationMs / 1000.0:0.0} s";
         Ui.Result(row, r.TimedOut ? $"time limit, {secs}" : r.Note is not null ? $"restarted, {secs}" : r.HadErrors ? $"errors, {secs}" : $"done, {secs}");
         await TrySend(w =>
@@ -377,30 +541,6 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         });
     }
 
-    async Task End(string? id, ClientWebSocket socket)
-    {
-        ended = true;
-        if (id is not null)
-        {
-            await TrySend(w =>
-            {
-                w.WriteString("t", "end_ack");
-                w.WriteString("id", id);
-            });
-        }
-        try
-        {
-            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "ended", CancellationToken.None);
-        }
-        catch
-        {
-            // Already closed.
-        }
-        ps.Dispose();
-        Ui.Activity("Your helper ended the session", "");
-        Ui.Ended("Your helper ended the session. Remote access is off, and nothing is left running. You can close this window.");
-    }
-
     static int? Int(JsonElement m, string name) =>
         m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
 
@@ -412,7 +552,7 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         }
         catch (Exception e)
         {
-            Ui.Activity("Could not send a reply: " + Describe(e), "lost");
+            if (!ended) Ui.Activity("Could not send a reply: " + Describe(e), "lost");
         }
     }
 

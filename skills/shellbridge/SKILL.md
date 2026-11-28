@@ -1,11 +1,11 @@
 ---
 name: shellbridge
-description: Run PowerShell on, take screenshots of, and click and type on a remote Windows PC through a shellbridge relay while someone at that PC has shellbridge.exe open. Use when the user says they (or a relative, friend or customer) have shellbridge or "the remote support tool" open on a PC and want you to look into or fix something there, or asks you to run commands on, look at or control a connected PC.
+description: Run PowerShell on, take screenshots of, and click and type on a remote Windows PC through a shellbridge relay, once the person at that PC has started a session in shellbridge.exe and given you its session code. Use when the user says they (or a relative, friend or customer) have shellbridge or "the remote support tool" open on a PC, gives you a shellbridge session code, or wants you to look into, fix, look at or control something on that PC.
 ---
 
 # shellbridge
 
-shellbridge gives you a PowerShell prompt on another Windows PC, plus its screen, mouse and keyboard, for as long as the person there keeps the shellbridge window open. You work through the bundled CLI, `scripts/shellbridge.py` (Python 3, standard library only), next to this file. Everything you do (each command, screenshot, click and keystroke) appears in that window's activity list, so the person can watch.
+shellbridge gives you a PowerShell prompt on another Windows PC, plus its screen, mouse and keyboard, while the person there has a session on. They start it with the Start session button, and their window shows a session code (like `K7P-2XW`). You can do nothing on that PC until they give you that code, and the code stops working when they press End session. You work through the bundled CLI, `scripts/shellbridge.py` (Python 3, standard library only), next to this file. Everything you do (each command, screenshot, click and keystroke) appears in that window's activity list, so the person can watch.
 
 ## Setup check
 
@@ -13,11 +13,13 @@ The CLI needs the relay's operator URL and token: `--url`/`--token`, env `SHELLB
 
 ## Workflow
 
-1. `python scripts/shellbridge.py list` shows the connected PCs: session code, PC name, user, whether the agent is elevated (admin), Windows and PowerShell versions. If nothing is connected and the user says they're starting it, run `python scripts/shellbridge.py wait` (up to 5 minutes).
-2. Confirm it is the right PC (name, user) when that is not obvious. `-s <code>` picks a session; it can be left out while only one PC is connected.
+1. Get the session code. Ask the user for the code shown in the shellbridge window (the person at the PC presses Start session to get one). Never guess or try codes: wrong codes are refused and logged, and repeated ones are throttled. `python scripts/shellbridge.py list` shows which PCs have a session on (PC name, user, admin or not, versions) but never their codes; `wait` waits up to 5 minutes for one to start.
+2. `python scripts/shellbridge.py connect <CODE>` checks the code with the PC (case and the dash do not matter) and remembers it: every later command uses it, and the person's window shows that you connected. Confirm it is the right PC (name, user) when that is not obvious. `-c <CODE>` on any command overrides the remembered code.
 3. Look before you change anything: gather facts with read-only commands first, then tell the user what you found and what you intend to do.
 4. Make the change, then verify it worked with a separate command.
-5. When the work is done, tell the user they can close the window. Run `python scripts/shellbridge.py end` only if the user asks; it disconnects the agent for good.
+5. When the work is done, say so; the person ends the session with End session. Run `python scripts/shellbridge.py end` only if the user asks: it ends the session on the PC (PowerShell is stopped, the window stays open showing that you ended it, and the code stops working).
+
+If a command fails with "no PC has that session code", the person probably ended the session or started a new one, which makes a new code: ask for the current code and `connect` again.
 
 Run commands like this. A short one fits as an argument:
 
@@ -45,7 +47,7 @@ Output goes to stdout. A status line goes to stderr, for example `[errors · exi
 - **One command at a time** per PC. A second `exec` while one runs gets "already running". Screenshots and input still work while a command runs, so you can watch and click through an installer you started.
 - **Processes you start belong to the session.** Anything started from it (including `Start-Process`) is killed on timeout, reset, `end`, or when the window closes. GUI programs you launch appear on the person's screen.
 - **Output** comes back as console-formatted text, 200 columns wide. Use `Format-List`, `Select-Object` or `ConvertTo-Json` to keep it readable, and filter at the source (`-First`, `Where-Object`) instead of dumping everything; output over 1,000,000 characters is cut in the middle. Progress bars are suppressed.
-- **Privileges.** `list` shows whether the agent is elevated. If not, admin-only work fails with access denied: ask the person to close the window and run shellbridge.exe again as administrator.
+- **Privileges.** `list` and `connect` show whether the agent is elevated. If not, admin-only work fails with access denied: ask the person to close the window, run shellbridge.exe again as administrator, start a session and give you the new code.
 ## Seeing and controlling the screen
 
 Prefer PowerShell when a command can do the job: it is exact, fast and verifiable. Use the screen for what only the screen shows or only clicks can do (an error dialog, a settings page, an app with no command line, guiding the person).
@@ -68,7 +70,7 @@ python scripts/shellbridge.py move 640 400
 - **The mouse pointer is drawn in** screenshots, and the CLI prints where it is.
 - **Typing goes to the focused control.** Click into the field first, check with a screenshot if unsure, then `type`. Use `key` for shortcuts and special keys; `type` handles any text, including non-English characters and new lines (sent as Enter).
 - **Secure screens are off-limits.** UAC prompts, the lock screen and the sign-in screen cannot be captured or clicked; the CLI says so. Ask the person at the PC to deal with them (or avoid them: commands from shellbridge already run elevated when the agent is).
-- **Elevated windows** (Task Manager, admin tools, installers) ignore input from a non-elevated agent: the CLI reports that Windows blocked the input. `list` shows whether the agent is an administrator.
+- **Elevated windows** (Task Manager, admin tools, installers) ignore input from a non-elevated agent: the CLI reports that Windows blocked the input. `connect` shows whether the agent is an administrator.
 - The person may be using the PC at the same time. Ask them to keep their hands off the mouse and keyboard while you work, and say what you are about to do before clicking through something that matters.
 
 ## Care on someone else's PC

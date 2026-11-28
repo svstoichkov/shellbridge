@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""shellbridge operator CLI: run PowerShell on, and see and control, a PC that has shellbridge.exe open.
+"""shellbridge operator CLI: run PowerShell on, and see and control, a PC that has a shellbridge session on.
 
-  shellbridge.py list                         connected PCs
-  shellbridge.py wait [-t SECONDS]            wait until a PC connects
-  shellbridge.py exec [-s ID] [-t SEC] [CMD]  run CMD (or the script on stdin when CMD is omitted)
-  shellbridge.py reset [-s ID]                restart that PC's PowerShell (clears variables)
-  shellbridge.py end [-s ID]                  end the session; the agent disconnects for good
+The person at the PC presses Start session and gives you the session code shown in their
+window. Nothing works without that code.
+
+  shellbridge.py list                         PCs with a session on (no codes)
+  shellbridge.py wait [-t SECONDS]            wait until a PC starts a session
+  shellbridge.py connect CODE                 check the code with the PC and use it from now on
+  shellbridge.py exec [-t SEC] [CMD]          run CMD (or the script on stdin when CMD is omitted)
+  shellbridge.py reset                        restart that PC's PowerShell (clears variables)
+  shellbridge.py end                          end the session on the PC (its window stays open)
 
   shellbridge.py screenshot [-o FILE] [--monitor N|all] [--region X Y W H] [--max-width PX]
   shellbridge.py click X Y [--right|--middle] [--double]
@@ -15,8 +19,9 @@
   shellbridge.py type TEXT                            (or the text on stdin)
   shellbridge.py key COMBO                            e.g. enter, ctrl+s, alt+f4, win+r, ctrl+shift+esc
 
+Every session command uses the code from the last `connect`; -c CODE overrides it.
 X/Y (and --region) are pixels in the most recent screenshot of that session; add --screen to
-give physical screen coordinates instead. -s may be left out while exactly one PC is connected.
+give physical screen coordinates instead.
 
 Configuration, first match wins:
   --url / --token
@@ -27,17 +32,26 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 CONFIG_FILE = Path.home() / '.shellbridge.json'
 STATE_DIR = Path(tempfile.gettempdir()) / 'shellbridge'
+CURRENT = STATE_DIR / 'current.json'
+
+
+def normalize(code):
+    return re.sub(r'[^A-Z0-9]', '', (code or '').upper())
+
+
+def display(code):
+    return f'{code[:3]}-{code[3:]}' if len(code) == 6 else code
 
 
 class Relay:
@@ -54,13 +68,15 @@ class Relay:
             sys.exit(f'not configured: set SHELLBRIDGE_URL and SHELLBRIDGE_TOKEN, or write {CONFIG_FILE} '
                      '({"url": "https://relay.example.com", "token": "..."})')
 
-    def call(self, method, path, body=None, timeout=30):
+    def call(self, method, path, body=None, timeout=30, code=None):
         content_type = 'text/plain; charset=utf-8'
         if isinstance(body, (dict, list)):
             body, content_type = json.dumps(body), 'application/json'
         data = body.encode('utf-8') if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method)
         req.add_header('Authorization', 'Bearer ' + self.token)
+        if code:
+            req.add_header('X-Shellbridge-Code', code)
         if data is not None:
             req.add_header('Content-Type', content_type)
         try:
@@ -75,37 +91,32 @@ class Relay:
         except urllib.error.URLError as e:
             sys.exit(f'relay unreachable ({self.url}): {e.reason}')
 
-    def sessions(self):
-        return self.call('GET', '/api/sessions')
-
-    def pick(self, session):
-        """Returns the session id to use."""
-        if session:
-            return session
-        sessions = self.sessions()
-        if len(sessions) == 1:
-            return sessions[0]['id']
-        if not sessions:
-            sys.exit('no PC is connected')
-        sys.exit('several PCs are connected; choose one with -s: '
-                 + ', '.join(f"{s['id']} ({s['host']})" for s in sessions))
+    def session(self, action, code, body=None, timeout=30, query=''):
+        return self.call('POST', f'/api/session/{action}{query}', body if body is not None else '', timeout, code)
 
 
-def api(sid, action):
-    return f'/api/sessions/{urllib.parse.quote(sid)}/{action}'
+def current_code(given):
+    """The code from -c, else env SHELLBRIDGE_CODE, else the last `connect`."""
+    code = normalize(given or os.environ.get('SHELLBRIDGE_CODE', ''))
+    if not code and CURRENT.exists():
+        code = normalize(json.loads(CURRENT.read_text(encoding='utf-8')).get('code', ''))
+    if not code:
+        sys.exit('no session code: ask the person at the PC for the code shown in their shellbridge window, '
+                 'then run `connect CODE`')
+    return code
 
 
-def state_file(sid):
-    return STATE_DIR / (sid.upper().replace('-', '') + '.json')
+def state_file(code):
+    return STATE_DIR / f'{code}.json'
 
 
-def to_screen(sid, x, y, screen):
+def to_screen(code, x, y, screen):
     """Maps a point from the last screenshot's pixels to physical screen pixels."""
     if screen:
         return x, y
-    f = state_file(sid)
+    f = state_file(code)
     if not f.exists():
-        sys.exit('no screenshot of this session yet: take one first, or pass --screen to use screen coordinates')
+        sys.exit('no screenshot in this session yet: take one first, or pass --screen to use screen coordinates')
     g = json.loads(f.read_text(encoding='utf-8'))
     return (g['x'] + round(x * g['width'] / g['imageWidth']),
             g['y'] + round(y * g['height'] / g['imageHeight']))
@@ -113,38 +124,53 @@ def to_screen(sid, x, y, screen):
 
 def describe(s):
     admin = 'admin' if s['elevated'] else 'not admin'
-    busy = ', busy' if s['busy'] else ''
+    busy = ', busy' if s.get('busy') else ''
     caps = s.get('caps') or ['exec']
     extra = '' if 'screen' in caps else ', commands only (agent before 1.1)'
-    return (f"{s['id']}  {s['host']}  {s['user']} ({admin}{busy}{extra})\n"
-            f"         {s['os']}, PowerShell {s['ps']}, agent {s['agent']}, from {s['ip']}, since {s['connectedAt']}")
+    return (f"{s['host']}  {s['user']} ({admin}{busy}{extra})\n"
+            f"    {s['os']}, PowerShell {s['ps']}, agent {s['agent']}, from {s['ip']}, since {s['connectedAt']}")
 
 
 def cmd_list(relay, _):
-    sessions = relay.sessions()
-    print('\n'.join(describe(s) for s in sessions) if sessions else 'no PC is connected')
+    sessions = relay.call('GET', '/api/sessions')
+    if not sessions:
+        print('no PC has a session on')
+        return 0
+    print('\n'.join(describe(s) for s in sessions))
+    print('(connecting to one takes the session code shown in its window)')
     return 0
 
 
 def cmd_wait(relay, a):
     deadline = time.monotonic() + a.timeout
     while True:
-        sessions = relay.sessions()
+        sessions = relay.call('GET', '/api/sessions')
         if sessions:
             print('\n'.join(describe(s) for s in sessions))
+            print('(now ask for the session code shown in the shellbridge window)')
             return 0
         if time.monotonic() >= deadline:
-            print(f'no PC connected within {a.timeout} s', file=sys.stderr)
+            print(f'no PC started a session within {a.timeout} s', file=sys.stderr)
             return 1
         time.sleep(2)
+
+
+def cmd_connect(relay, a):
+    code = normalize(a.code_arg)
+    if not code:
+        sys.exit('give the session code shown in the shellbridge window, e.g. connect ABC-DEF')
+    info = relay.session('connect', code, timeout=30)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    CURRENT.write_text(json.dumps({'code': code}), encoding='utf-8')
+    print(f'connected to {display(code)}: {describe(info)}')
+    return 0
 
 
 def cmd_exec(relay, a):
     script = ' '.join(a.command) if a.command else sys.stdin.read()
     if not script.strip():
         sys.exit('empty command')
-    sid = relay.pick(a.session)
-    r = relay.call('POST', api(sid, 'exec') + f'?timeout={a.timeout}', script, timeout=a.timeout + 60)
+    r = relay.session('exec', current_code(a.code), script, timeout=a.timeout + 60, query=f'?timeout={a.timeout}')
     if r.get('output'):
         print(r['output'])
     sys.stdout.flush()
@@ -166,31 +192,34 @@ def cmd_exec(relay, a):
 
 
 def cmd_reset(relay, a):
-    print(relay.call('POST', api(relay.pick(a.session), 'reset'), '', timeout=90).get('note', ''))
+    print(relay.session('reset', current_code(a.code), timeout=90).get('note', ''))
     return 0
 
 
 def cmd_end(relay, a):
-    print(relay.call('POST', api(relay.pick(a.session), 'end'), '', timeout=30).get('note', ''))
+    code = current_code(a.code)
+    print(relay.session('end', code, timeout=30).get('note', ''))
+    if CURRENT.exists() and normalize(json.loads(CURRENT.read_text(encoding='utf-8')).get('code', '')) == code:
+        CURRENT.unlink()
     return 0
 
 
 def cmd_screenshot(relay, a):
-    sid = relay.pick(a.session)
+    code = current_code(a.code)
     body = {'maxWidth': a.max_width}
     if a.region:
-        x, y = to_screen(sid, a.region[0], a.region[1], a.screen)
-        x2, y2 = to_screen(sid, a.region[0] + a.region[2], a.region[1] + a.region[3], a.screen)
+        x, y = to_screen(code, a.region[0], a.region[1], a.screen)
+        x2, y2 = to_screen(code, a.region[0] + a.region[2], a.region[1] + a.region[3], a.screen)
         body.update(x=x, y=y, width=max(1, x2 - x), height=max(1, y2 - y))
     elif a.monitor is not None:
         body['monitor'] = -1 if a.monitor == 'all' else int(a.monitor)
-    r = relay.call('POST', api(sid, 'screenshot'), body, timeout=90)
+    r = relay.session('screenshot', code, body, timeout=90)
     png = base64.b64decode(r.pop('png'))
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    out = Path(a.output) if a.output else STATE_DIR / f"{sid.replace('-', '')}-{datetime.now():%Y%m%d-%H%M%S}.png"
+    out = Path(a.output) if a.output else STATE_DIR / f'{code}-{datetime.now():%Y%m%d-%H%M%S}.png'
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(png)
-    state_file(sid).write_text(json.dumps(r), encoding='utf-8')
+    state_file(code).write_text(json.dumps(r), encoding='utf-8')
     scale = r['imageWidth'] / r['width']
     print(out)
     print(f"image {r['imageWidth']}x{r['imageHeight']} = screen {r['width']}x{r['height']} at {r['x']},{r['y']}"
@@ -209,51 +238,51 @@ def cmd_screenshot(relay, a):
     return 0
 
 
-def send_input(relay, sid, body, label):
-    relay.call('POST', api(sid, 'input'), body, timeout=90)
+def send_input(relay, code, body, label):
+    relay.session('input', code, body, timeout=90)
     print(label)
     return 0
 
 
 def cmd_click(relay, a):
-    sid = relay.pick(a.session)
-    x, y = to_screen(sid, a.x, a.y, a.screen)
+    code = current_code(a.code)
+    x, y = to_screen(code, a.x, a.y, a.screen)
     button = 'right' if a.right else 'middle' if a.middle else 'left'
     count = 2 if a.double else 1
-    return send_input(relay, sid, {'action': 'click', 'x': x, 'y': y, 'button': button, 'count': count},
+    return send_input(relay, code, {'action': 'click', 'x': x, 'y': y, 'button': button, 'count': count},
                       f"{'double-' if a.double else ''}{button}-clicked at screen {x},{y}")
 
 
 def cmd_move(relay, a):
-    sid = relay.pick(a.session)
-    x, y = to_screen(sid, a.x, a.y, a.screen)
-    return send_input(relay, sid, {'action': 'move', 'x': x, 'y': y}, f'moved to screen {x},{y}')
+    code = current_code(a.code)
+    x, y = to_screen(code, a.x, a.y, a.screen)
+    return send_input(relay, code, {'action': 'move', 'x': x, 'y': y}, f'moved to screen {x},{y}')
 
 
 def cmd_drag(relay, a):
-    sid = relay.pick(a.session)
-    x1, y1 = to_screen(sid, a.x1, a.y1, a.screen)
-    x2, y2 = to_screen(sid, a.x2, a.y2, a.screen)
-    return send_input(relay, sid, {'action': 'drag', 'x': x1, 'y': y1, 'x2': x2, 'y2': y2},
+    code = current_code(a.code)
+    x1, y1 = to_screen(code, a.x1, a.y1, a.screen)
+    x2, y2 = to_screen(code, a.x2, a.y2, a.screen)
+    return send_input(relay, code, {'action': 'drag', 'x': x1, 'y': y1, 'x2': x2, 'y2': y2},
                       f'dragged from screen {x1},{y1} to {x2},{y2}')
 
 
 def cmd_scroll(relay, a):
-    sid = relay.pick(a.session)
-    x, y = to_screen(sid, a.x, a.y, a.screen)
+    code = current_code(a.code)
+    x, y = to_screen(code, a.x, a.y, a.screen)
     body = {'action': 'scroll', 'x': x, 'y': y, 'amount': a.amount, 'horizontal': a.horizontal}
-    return send_input(relay, sid, body, f'scrolled {a.amount} at screen {x},{y}')
+    return send_input(relay, code, body, f'scrolled {a.amount} at screen {x},{y}')
 
 
 def cmd_type(relay, a):
     text = ' '.join(a.text) if a.text else sys.stdin.read()
     if not text:
         sys.exit('nothing to type')
-    return send_input(relay, relay.pick(a.session), {'action': 'type', 'text': text}, f'typed {len(text)} characters')
+    return send_input(relay, current_code(a.code), {'action': 'type', 'text': text}, f'typed {len(text)} characters')
 
 
 def cmd_key(relay, a):
-    return send_input(relay, relay.pick(a.session), {'action': 'key', 'keys': a.keys}, f'pressed {a.keys}')
+    return send_input(relay, current_code(a.code), {'action': 'key', 'keys': a.keys}, f'pressed {a.keys}')
 
 
 def main():
@@ -270,7 +299,7 @@ def main():
     def add(name, fn, session=True, screen=False):
         sp = sub.add_parser(name)
         if session:
-            sp.add_argument('-s', '--session')
+            sp.add_argument('-c', '--code', help='session code (default: the one from the last connect)')
         if screen:
             sp.add_argument('--screen', action='store_true', help='coordinates are physical screen pixels')
         sp.set_defaults(fn=fn)
@@ -279,6 +308,8 @@ def main():
     add('list', cmd_list, session=False)
     w = add('wait', cmd_wait, session=False)
     w.add_argument('-t', '--timeout', type=int, default=300)
+    cn = add('connect', cmd_connect, session=False)
+    cn.add_argument('code_arg', metavar='CODE')
     e = add('exec', cmd_exec)
     e.add_argument('-t', '--timeout', type=int, default=120)
     e.add_argument('command', nargs=argparse.REMAINDER)

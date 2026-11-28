@@ -1,7 +1,9 @@
-// shellbridge relay. The portable agent (shellbridge.exe) started on a PC connects
-// out to /agent over WebSocket and keeps the connection while its window is open;
-// the operator lists those PCs, runs PowerShell on them and sees and controls their
-// screen through /api.
+// shellbridge relay. The portable agent (shellbridge.exe) connects out to /agent over
+// WebSocket while the person at the PC has a session started. The operator runs
+// PowerShell on it and sees and controls its screen through /api, but only with the
+// session code shown in that PC's window (header X-Shellbridge-Code); the agent checks
+// the code again on every request. The relay never stores or lists codes: agents send
+// a salted hash of theirs.
 // Expose only /agent and the download publicly; keep /api private (see README).
 import http from 'node:http';
 import fs from 'node:fs';
@@ -22,10 +24,19 @@ const MAX_TIMEOUT = 3600;
 const MAX_COMMAND_BYTES = 8 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 10_000;
 const PING_MS = 25_000;
-const SID_RE = /^[A-Z0-9]{4,12}$/;
+const MAX_CODE_FAILURES = 10; // wrong or unknown codes per minute, across the API
+const SID_RE = /^[A-Za-z0-9]{4,32}$/;
+const CODE_RE = /^[A-Z0-9]{4,12}$/;
+const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key'];
 
-/** sid -> { ws, info, secret, ip, connectedAt, lastSeen, busy, uiBusy, pending: Map<id, {resolve, reject, timer}> } */
+/**
+ * sid -> { ws, sid, secret, codeHash, legacyCode, info, ip, connectedAt, lastSeen, busy, uiBusy,
+ *          pending: Map<id, {resolve, reject, timer}> }
+ * sid is the agent's random routing id, never shown to anyone. codeHash is sha256("<sid>:<code>");
+ * agents before 1.2 send none, and their sid is the code shown in their window (legacyCode).
+ */
 const sessions = new Map();
+const codeFailures = [];
 
 function secret(name) {
   const file = process.env[`${name}_FILE`];
@@ -52,12 +63,30 @@ function clientIp(req) {
   return (typeof fwd === 'string' && fwd.split(',')[0].trim()) || req.socket.remoteAddress || '';
 }
 
-function normalizeSid(sid) {
-  return String(sid || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function normalizeCode(code) {
+  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-function displaySid(sid) {
-  return sid.length === 6 ? `${sid.slice(0, 3)}-${sid.slice(3)}` : sid;
+function codeHash(sid, code) {
+  return crypto.createHash('sha256').update(`${sid}:${code}`).digest('hex');
+}
+
+/** How a session appears in logs: the PC name and the first characters of its routing id, never the code. */
+function label(s) {
+  return `${s.info.host || '?'}#${s.sid.slice(0, 4)}`;
+}
+
+function findByCode(code) {
+  for (const s of sessions.values()) {
+    if (s.codeHash ? sameSecret(codeHash(s.sid, code), s.codeHash) : sameSecret(code, s.legacyCode)) return s;
+  }
+  return null;
+}
+
+function tooManyFailures() {
+  const cutoff = Date.now() - 60_000;
+  while (codeFailures.length && codeFailures[0] < cutoff) codeFailures.shift();
+  return codeFailures.length >= MAX_CODE_FAILURES;
 }
 
 function send(ws, msg) {
@@ -74,7 +103,9 @@ function failPending(session, message) {
   session.uiBusy = false;
 }
 
-/** Sends a request to the agent and resolves with its reply (matched by id). */
+class Denied extends Error {}
+
+/** Sends a request to the agent and resolves with its reply (matched by id); rejects with Denied if the agent refuses the code. */
 function request(session, msg, timeoutMs) {
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
@@ -82,14 +113,17 @@ function request(session, msg, timeoutMs) {
       session.pending.delete(id);
       reject(new Error('the agent did not answer in time'));
     }, timeoutMs);
-    session.pending.set(id, { resolve, reject, timer });
+    session.pending.set(id, {
+      resolve: (reply) => (reply.t === 'denied' ? reject(new Denied(reply.error || 'the agent refused the session code')) : resolve(reply)),
+      reject,
+      timer,
+    });
     send(session.ws, { ...msg, id });
   });
 }
 
-function publicInfo(sid, s) {
+function publicInfo(s) {
   return {
-    id: displaySid(sid),
     host: s.info.host,
     user: s.info.user,
     os: s.info.os,
@@ -131,9 +165,11 @@ wss.on('connection', (ws, req) => {
 
     if (msg.t === 'hello' && sid === null) {
       clearTimeout(helloTimer);
-      const wanted = normalizeSid(msg.sid);
-      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16) {
-        send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id or secret' });
+      const wanted = String(msg.sid || '');
+      const hash = typeof msg.codeHash === 'string' && /^[0-9a-f]{64}$/.test(msg.codeHash) ? msg.codeHash : null;
+      const legacyCode = hash ? null : normalizeCode(wanted);
+      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || (!hash && !CODE_RE.test(legacyCode))) {
+        send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id, code or secret' });
         ws.close(4000, 'bad hello');
         return;
       }
@@ -155,9 +191,12 @@ wss.on('connection', (ws, req) => {
       }
       sid = wanted;
       const now = new Date().toISOString();
-      sessions.set(sid, {
+      const s = {
         ws,
+        sid,
         secret: msg.secret,
+        codeHash: hash,
+        legacyCode,
         ip,
         info: {
           host: String(msg.host || ''),
@@ -174,16 +213,17 @@ wss.on('connection', (ws, req) => {
         busy: false,
         uiBusy: false,
         pending: new Map(),
-      });
+      };
+      sessions.set(sid, s);
       send(ws, { t: 'welcome', sid });
-      log(`agent ${existing ? 'reconnected' : 'connected'}`, displaySid(sid), msg.host, msg.user, `admin=${Boolean(msg.elevated)}`, ip);
+      log(`agent ${existing ? 'reconnected' : 'connected'}`, label(s), s.info.user, `admin=${s.info.elevated}`, `agent=${s.info.agent}`, ip);
       return;
     }
 
     const s = sid && sessions.get(sid);
     if (!s || s.ws !== ws) return;
     s.lastSeen = new Date().toISOString();
-    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done'];
+    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done', 'verified', 'denied'];
     if (replies.includes(msg.t) && s.pending.has(msg.id)) {
       const p = s.pending.get(msg.id);
       s.pending.delete(msg.id);
@@ -198,7 +238,7 @@ wss.on('connection', (ws, req) => {
     if (s && s.ws === ws) {
       failPending(s, 'the agent disconnected');
       sessions.delete(sid);
-      log('agent disconnected', displaySid(sid), s.info.host);
+      log('agent disconnected', label(s));
     }
   });
   ws.on('error', () => {});
@@ -218,9 +258,8 @@ setInterval(() => {
 // ---------------------------------------------------------------- HTTP
 
 function json(res, status, body) {
-  const text = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(text);
+  res.end(JSON.stringify(body));
 }
 
 function readBody(req, limit) {
@@ -242,13 +281,11 @@ function readBody(req, limit) {
 }
 
 function authorized(req) {
-  const h = req.headers.authorization || '';
-  const m = /^Bearer\s+(.+)$/i.exec(h);
+  const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
   return Boolean(m) && sameSecret(m[1].trim(), OPERATOR_TOKEN);
 }
 
 function serveExe(req, res) {
-  if (!EXE_PATH) return json(res, 404, { error: 'not found' });
   fs.stat(EXE_PATH, (err, st) => {
     if (err || !st.isFile()) return json(res, 404, { error: 'not found' });
     res.writeHead(200, {
@@ -266,82 +303,103 @@ function serveExe(req, res) {
 async function handleApi(req, res, url) {
   if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
 
+  // Connected PCs, without anything that would let you act on one: that takes the code.
   if (url.pathname === '/api/sessions' && req.method === 'GET') {
-    return json(res, 200, [...sessions].map(([sid, s]) => publicInfo(sid, s)));
+    return json(res, 200, [...sessions.values()].map(publicInfo));
   }
 
-  const m = /^\/api\/sessions\/([^/]+)\/(exec|reset|end|screenshot|input)$/.exec(url.pathname);
+  const m = /^\/api\/session\/(connect|exec|reset|end|screenshot|input)$/.exec(url.pathname);
   if (!m || req.method !== 'POST') return json(res, 404, { error: 'not found' });
-  const sid = normalizeSid(decodeURIComponent(m[1]));
-  const s = sessions.get(sid);
-  if (!s) return json(res, 404, { error: `no session ${m[1]}` });
-  const action = m[2];
+  const action = m[1];
 
-  if (action === 'exec') {
-    let cmd;
-    try {
-      cmd = await readBody(req, MAX_COMMAND_BYTES);
-    } catch (e) {
-      return json(res, 413, { error: e.message });
-    }
-    if (!cmd.trim()) return json(res, 400, { error: 'empty command' });
-    const t = Number(url.searchParams.get('timeout') || DEFAULT_TIMEOUT);
-    const timeout = Number.isFinite(t) ? Math.min(Math.max(Math.round(t), 1), MAX_TIMEOUT) : DEFAULT_TIMEOUT;
-    if (s.busy) return json(res, 409, { error: 'a command is already running in this session' });
-    s.busy = true;
-    const started = Date.now();
-    log('exec', displaySid(sid), s.info.host, `timeout=${timeout}s`, JSON.stringify(cmd.length > 300 ? cmd.slice(0, 300) + '…' : cmd));
-    try {
-      // The agent enforces the timeout itself; the margin covers restarting PowerShell.
-      const r = await request(s, { t: 'exec', cmd, timeout }, (timeout + 30) * 1000);
-      log('result', displaySid(sid), `errors=${Boolean(r.hadErrors)}`, `exit=${r.exitCode ?? '-'}`, `timedOut=${Boolean(r.timedOut)}`, `${Date.now() - started}ms`);
-      return json(res, 200, {
-        output: String(r.output ?? ''),
-        hadErrors: Boolean(r.hadErrors),
-        exitCode: r.exitCode ?? null,
-        durationMs: r.durationMs ?? Date.now() - started,
-        timedOut: Boolean(r.timedOut),
-        truncated: Boolean(r.truncated),
-        note: r.note || null,
-      });
-    } catch (e) {
-      log('exec failed', displaySid(sid), e.message);
-      return json(res, 502, { error: e.message });
-    } finally {
-      if (sessions.get(sid) === s) s.busy = false;
-    }
+  if (tooManyFailures()) return json(res, 429, { error: 'too many wrong session codes; wait a minute' });
+  const code = normalizeCode(req.headers['x-shellbridge-code']);
+  if (!code) return json(res, 403, { error: 'a session code is required (header X-Shellbridge-Code): ask the person at the PC for the code in their shellbridge window' });
+  const s = findByCode(code);
+  if (!s) {
+    codeFailures.push(Date.now());
+    log('wrong session code', action, clientIp(req));
+    return json(res, 403, { error: 'no PC has that session code: check it with the person at the PC (it changes every time they start a session)' });
   }
+  const hasCodeCheck = s.info.caps.includes('code');
 
-  if (action === 'screenshot' || action === 'input') return handleScreen(req, res, sid, s, action);
-
-  if (action === 'reset') {
-    if (s.busy) return json(res, 409, { error: 'a command is running; it is stopped by its timeout' });
-    s.busy = true;
-    try {
-      const r = await request(s, { t: 'reset' }, 60_000);
-      log('reset', displaySid(sid), s.info.host);
-      return json(res, 200, { note: r.note || 'PowerShell restarted' });
-    } catch (e) {
-      return json(res, 502, { error: e.message });
-    } finally {
-      if (sessions.get(sid) === s) s.busy = false;
-    }
-  }
-
-  // end: the agent stops PowerShell, disconnects and does not reconnect.
   try {
-    await request(s, { t: 'end' }, 15_000);
-  } catch {
-    // It may close before acknowledging.
+    switch (action) {
+      case 'connect': {
+        if (hasCodeCheck) await request(s, { t: 'verify', code }, 15_000);
+        log('operator connected', label(s));
+        return json(res, 200, publicInfo(s));
+      }
+      case 'exec':
+        return await handleExec(req, res, url, s, code);
+      case 'reset': {
+        if (s.busy) return json(res, 409, { error: 'a command is running; it is stopped by its timeout' });
+        s.busy = true;
+        try {
+          const r = await request(s, { t: 'reset', code }, 60_000);
+          log('reset', label(s));
+          return json(res, 200, { note: r.note || 'PowerShell restarted' });
+        } finally {
+          if (sessions.get(s.sid) === s) s.busy = false;
+        }
+      }
+      case 'end': {
+        try {
+          await request(s, { t: 'end', code }, 15_000);
+        } catch (e) {
+          if (e instanceof Denied) throw e;
+          // It may close before acknowledging.
+        }
+        log('end', label(s));
+        return json(res, 200, { note: 'session ended' });
+      }
+      default:
+        return await handleScreen(req, res, s, code, action);
+    }
+  } catch (e) {
+    if (e instanceof Denied) {
+      log('agent refused the code', action, label(s));
+      return json(res, 403, { error: e.message });
+    }
+    log(`${action} failed`, label(s), e.message);
+    return json(res, 502, { error: e.message });
   }
-  log('end', displaySid(sid), s.info.host);
-  return json(res, 200, { note: 'session ended' });
 }
 
-const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key'];
+async function handleExec(req, res, url, s, code) {
+  let cmd;
+  try {
+    cmd = await readBody(req, MAX_COMMAND_BYTES);
+  } catch (e) {
+    return json(res, 413, { error: e.message });
+  }
+  if (!cmd.trim()) return json(res, 400, { error: 'empty command' });
+  const t = Number(url.searchParams.get('timeout') || DEFAULT_TIMEOUT);
+  const timeout = Number.isFinite(t) ? Math.min(Math.max(Math.round(t), 1), MAX_TIMEOUT) : DEFAULT_TIMEOUT;
+  if (s.busy) return json(res, 409, { error: 'a command is already running in this session' });
+  s.busy = true;
+  const started = Date.now();
+  log('exec', label(s), `timeout=${timeout}s`, JSON.stringify(cmd.length > 300 ? cmd.slice(0, 300) + '…' : cmd));
+  try {
+    // The agent enforces the timeout itself; the margin covers restarting PowerShell.
+    const r = await request(s, { t: 'exec', code, cmd, timeout }, (timeout + 30) * 1000);
+    log('result', label(s), `errors=${Boolean(r.hadErrors)}`, `exit=${r.exitCode ?? '-'}`, `timedOut=${Boolean(r.timedOut)}`, `${Date.now() - started}ms`);
+    return json(res, 200, {
+      output: String(r.output ?? ''),
+      hadErrors: Boolean(r.hadErrors),
+      exitCode: r.exitCode ?? null,
+      durationMs: r.durationMs ?? Date.now() - started,
+      timedOut: Boolean(r.timedOut),
+      truncated: Boolean(r.truncated),
+      note: r.note || null,
+    });
+  } finally {
+    if (sessions.get(s.sid) === s) s.busy = false;
+  }
+}
 
 /** Screenshots and mouse/keyboard input: one at a time per session, alongside a running command. */
-async function handleScreen(req, res, sid, s, action) {
+async function handleScreen(req, res, s, code, action) {
   const cap = action === 'screenshot' ? 'screen' : 'input';
   if (!s.info.caps.includes(cap)) {
     const what = action === 'screenshot' ? 'take screenshots' : 'control the mouse and keyboard';
@@ -359,31 +417,28 @@ async function handleScreen(req, res, sid, s, action) {
   s.uiBusy = true;
   try {
     if (action === 'screenshot') {
-      const r = await request(s, { t: 'screenshot', monitor: num('monitor'), x: num('x'), y: num('y'), width: num('width'), height: num('height'), maxWidth: num('maxWidth') }, 60_000);
+      const r = await request(s, { t: 'screenshot', code, monitor: num('monitor'), x: num('x'), y: num('y'), width: num('width'), height: num('height'), maxWidth: num('maxWidth') }, 60_000);
       if (!r.ok) {
-        log('screenshot failed', displaySid(sid), r.error);
+        log('screenshot failed', label(s), r.error);
         return json(res, 422, { error: r.error || 'screenshot failed' });
       }
-      log('screenshot', displaySid(sid), s.info.host, `${r.width}x${r.height} at ${r.x},${r.y} -> ${r.imageWidth}x${r.imageHeight}`);
+      log('screenshot', label(s), `${r.width}x${r.height} at ${r.x},${r.y} -> ${r.imageWidth}x${r.imageHeight}`);
       const { t, id, ok, ...shot } = r;
       return json(res, 200, shot);
     }
     if (!INPUT_ACTIONS.includes(body.action)) return json(res, 400, { error: `action must be one of ${INPUT_ACTIONS.join(', ')}` });
-    const msg = { t: 'input', action: body.action };
+    const msg = { t: 'input', code, action: body.action };
     for (const k of ['x', 'y', 'x2', 'y2', 'count', 'amount']) if (num(k) !== undefined) msg[k] = num(k);
     for (const k of ['button', 'text', 'keys']) if (typeof body[k] === 'string') msg[k] = body[k];
     if (typeof body.horizontal === 'boolean') msg.horizontal = body.horizontal;
-    const shown = { ...msg, t: undefined };
+    const shown = { ...msg, t: undefined, code: undefined };
     if (typeof shown.text === 'string' && shown.text.length > 100) shown.text = shown.text.slice(0, 100) + '…';
-    log('input', displaySid(sid), s.info.host, JSON.stringify(shown));
+    log('input', label(s), JSON.stringify(shown));
     const r = await request(s, msg, 60_000);
     if (!r.ok) return json(res, 422, { error: r.error || 'input failed' });
     return json(res, 200, { ok: true });
-  } catch (e) {
-    log(`${action} failed`, displaySid(sid), e.message);
-    return json(res, 502, { error: e.message });
   } finally {
-    if (sessions.get(sid) === s) s.uiBusy = false;
+    if (sessions.get(s.sid) === s) s.uiBusy = false;
   }
 }
 

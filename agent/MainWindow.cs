@@ -4,7 +4,7 @@ using static Shellbridge.Win32;
 
 namespace Shellbridge;
 
-enum UiState { Busy, Ok, Warn, Error, Ended }
+enum UiState { Idle, Busy, Ok, Warn, Error, Ended }
 
 /// <summary>Thread-safe front for the window: every call is queued to the UI thread.</summary>
 static class Ui
@@ -13,7 +13,13 @@ static class Ui
 
     public static void Status(UiState state, string text) => MainWindow.Post(() => MainWindow.SetStatus(state, text));
 
+    public static void Starting() => MainWindow.Post(MainWindow.SetStarting);
+
     public static void Session(string code) => MainWindow.Post(() => MainWindow.SetSession(code));
+
+    public static void Idle(UiState state, string status, string message) => MainWindow.Post(() => MainWindow.SetIdle(state, status, message));
+
+    public static void DisableStart() => MainWindow.Post(MainWindow.DisableStart);
 
     /// <summary>Adds an activity row and returns its handle for <see cref="Result"/>.</summary>
     public static int Activity(string text, string result = "")
@@ -26,11 +32,10 @@ static class Ui
 
     public static void Result(int row, string result) => MainWindow.Post(() => MainWindow.SetResult(row, result));
 
-    public static void Ended(string text) => MainWindow.Post(() => MainWindow.SetEnded(text));
-
+    /// <summary>Shows an error whatever the mode, and logs the detail.</summary>
     public static void Fail(string status, string detail)
     {
-        Status(UiState.Error, status);
+        MainWindow.Post(() => MainWindow.SetError(status));
         Activity(detail, "error");
     }
 
@@ -70,20 +75,28 @@ static unsafe class MainWindow
         TextSecondary = 0x5F5F5F, TextTertiary = 0x8A8A8A, Green = 0x0F7B0F, Amber = 0x005D9D, Red = 0x1C2BC4,
         Accent = 0xB85F00, Gray = 0x8A8A8A;
 
+    const string IdleText =
+        "Press Start session when your helper asks for it. You will get a session code to give them; they cannot connect without it, and nothing happens until you start.";
+    const string ConnectingText = "Connecting to the server… Your session code will appear here.";
+    const string ActiveText =
+        "Give your helper this session code. With it they can see this screen, use the mouse and keyboard, and run commands while the session is on. Everything they do is listed below. Press End session to stop.";
+
+    /// <summary>Set by Program: what the Start session and End session button does. Run off the UI thread.</summary>
+    public static Action? StartRequested, EndRequested;
+
     static readonly ConcurrentQueue<Action> Queue = new();
     static IntPtr hwnd, list, button, instance;
     static IntPtr fontTitle, fontCode, fontBody, fontBodyBold, fontSmall, fontLabel;
     static uint dpi = 96;
     static SystemInfo info = null!;
-    static UiState state = UiState.Busy;
-    static string status = "Starting…", code = "", explanation = "";
+    static UiState state = UiState.Idle;
+    static string status = "Not started", code = "", explanation = IdleText;
     static int rows;
-    static bool ended;
+    static bool active;
 
     public static void Create(SystemInfo systemInfo)
     {
         info = systemInfo;
-        explanation = "While this window is open, your helper can see this screen, use the mouse and keyboard, and run commands. Everything they do is listed below. Close this window to end remote access.";
         instance = GetModuleHandleW(IntPtr.Zero);
 
         var icc = new INITCOMMONCONTROLSEX { dwSize = (uint)sizeof(INITCOMMONCONTROLSEX), dwICC = 0x1 | 0x4000 };
@@ -122,12 +135,13 @@ static unsafe class MainWindow
         AddColumn(1, "Activity", 300);
         AddColumn(2, "Result", 150);
 
-        button = CreateWindowExW(0, "BUTTON", "End session", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        button = CreateWindowExW(0, "BUTTON", "Start session", WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x1 /* BS_DEFPUSHBUTTON */,
             0, 0, 10, 10, hwnd, IdButton, instance, IntPtr.Zero);
         ApplyFonts();
         PlaceWindow();
         ShowWindow(hwnd, 1);
         SetForegroundWindow(hwnd);
+        SetFocus(button);
     }
 
     public static int Run()
@@ -150,32 +164,59 @@ static unsafe class MainWindow
 
     // ---------------------------------------------------------------- state (UI thread)
 
+    /// <summary>Connection status while a session is on; ignored once it has ended.</summary>
     public static void SetStatus(UiState s, string text)
     {
-        if (ended) return;
+        if (!active) return;
         state = s;
         status = text;
-        SetWindowTextW(hwnd, code.Length > 0 && s == UiState.Ok ? $"Remote support — {code}" : $"Remote support — {text.TrimEnd('…')}");
+        SetWindowTextW(hwnd, code.Length > 0 ? $"Remote support — {code}" : $"Remote support — {text.TrimEnd('…')}");
+        Invalidate();
+    }
+
+    public static void SetError(string text)
+    {
+        state = UiState.Error;
+        status = text;
+        Invalidate();
+    }
+
+    public static void SetStarting()
+    {
+        active = true;
+        code = "";
+        state = UiState.Busy;
+        status = "Starting…";
+        explanation = ConnectingText;
+        SetWindowTextW(button, "End session");
+        SetWindowTextW(hwnd, "Remote support — starting");
+        Layout();
         Invalidate();
     }
 
     public static void SetSession(string sessionCode)
     {
+        if (!active) return;
         code = sessionCode;
-        SetStatus(UiState.Ok, "Connected");
+        explanation = ActiveText;
+        Layout();
+        SetStatus(UiState.Ok, "Waiting for your helper");
     }
 
-    public static void SetEnded(string text)
+    public static void SetIdle(UiState s, string statusText, string message)
     {
-        state = UiState.Ended;
-        status = "Session ended";
-        explanation = text;
-        ended = true;
-        SetWindowTextW(hwnd, "Remote support — ended");
-        SetWindowTextW(button, "Close");
+        active = false;
+        code = "";
+        state = s;
+        status = statusText;
+        explanation = message;
+        SetWindowTextW(button, "Start session");
+        SetWindowTextW(hwnd, "Remote support");
         Layout();
         Invalidate();
     }
+
+    public static void DisableStart() => EnableWindow(button, false);
 
     public static void AddRow(string time, string text, string result)
     {
@@ -230,7 +271,12 @@ static unsafe class MainWindow
                     Invalidate();
                     return IntPtr.Zero;
                 case WM_COMMAND:
-                    if (((long)wParam & 0xFFFF) == IdButton) DestroyWindow(h);
+                    if (((long)wParam & 0xFFFF) == IdButton)
+                    {
+                        // Starting connects and ending stops PowerShell: neither runs on the UI thread.
+                        var act = active ? EndRequested : StartRequested;
+                        if (act is not null) Task.Run(act);
+                    }
                     return IntPtr.Zero;
                 case WM_CLOSE:
                     DestroyWindow(h);
@@ -314,7 +360,7 @@ static unsafe class MainWindow
             UiState.Ok => Green,
             UiState.Warn => Amber,
             UiState.Error => Red,
-            UiState.Ended => Gray,
+            UiState.Ended or UiState.Idle => Gray,
             _ => Accent,
         };
         var d = S(10);
@@ -326,7 +372,7 @@ static unsafe class MainWindow
         if (code.Length > 0)
         {
             Text(mem, "SESSION CODE", fontLabel, TextSecondary, new RECT(right - S(200), S(22), right, S(40)), DT_RIGHT | DT_SINGLELINE);
-            Text(mem, code, fontCode, ended ? TextTertiary : TextPrimary, new RECT(right - S(220), S(38), right, S(76)), DT_RIGHT | DT_SINGLELINE);
+            Text(mem, code, fontCode, TextPrimary, new RECT(right - S(220), S(38), right, S(76)), DT_RIGHT | DT_SINGLELINE);
         }
 
         var who = $"{info.Host}  ·  {info.User}  ·  {(info.Elevated ? "administrator" : "not administrator")}";
