@@ -1,0 +1,432 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using static Shellbridge.Win32;
+
+namespace Shellbridge;
+
+enum UiState { Busy, Ok, Warn, Error, Ended }
+
+/// <summary>Thread-safe front for the window: every call is queued to the UI thread.</summary>
+static class Ui
+{
+    static int nextRow;
+
+    public static void Status(UiState state, string text) => MainWindow.Post(() => MainWindow.SetStatus(state, text));
+
+    public static void Session(string code) => MainWindow.Post(() => MainWindow.SetSession(code));
+
+    /// <summary>Adds an activity row and returns its handle for <see cref="Result"/>.</summary>
+    public static int Activity(string text, string result = "")
+    {
+        var row = Interlocked.Increment(ref nextRow) - 1;
+        var time = DateTime.Now.ToString("HH:mm:ss");
+        MainWindow.Post(() => MainWindow.AddRow(time, OneLine(text), result));
+        return row;
+    }
+
+    public static void Result(int row, string result) => MainWindow.Post(() => MainWindow.SetResult(row, result));
+
+    public static void Ended(string text) => MainWindow.Post(() => MainWindow.SetEnded(text));
+
+    public static void Fail(string status, string detail)
+    {
+        Status(UiState.Error, status);
+        Activity(detail, "error");
+    }
+
+    static string OneLine(string s)
+    {
+        var lines = s.Trim().Split('\n');
+        var first = lines[0].TrimEnd('\r');
+        if (first.Length > 160) first = first[..159] + "…";
+        return lines.Length > 1 ? $"{first}   (+{lines.Length - 1} lines)" : first;
+    }
+}
+
+/// <summary>
+/// The agent's window, plain Win32 so it stays inside the native AOT exe: a header with
+/// the status, session code and PC, the activity list, and an End session button.
+/// </summary>
+static unsafe class MainWindow
+{
+    const string ClassName = "ShellbridgeWindow";
+    const uint WmAppDrain = 0x8001;
+    const int IdList = 101, IdButton = 102;
+
+    // Window messages and styles
+    const uint WM_DESTROY = 0x0002, WM_SIZE = 0x0005, WM_PAINT = 0x000F, WM_CLOSE = 0x0010, WM_ERASEBKGND = 0x0014,
+        WM_GETMINMAXINFO = 0x0024, WM_SETFONT = 0x0030, WM_COMMAND = 0x0111, WM_DPICHANGED = 0x02E0;
+    const uint WS_OVERLAPPEDWINDOW = 0x00CF0000, WS_CLIPCHILDREN = 0x02000000, WS_CHILD = 0x40000000,
+        WS_VISIBLE = 0x10000000, WS_TABSTOP = 0x00010000;
+    const uint LVS_REPORT = 0x0001, LVS_SINGLESEL = 0x0004, LVS_NOSORTHEADER = 0x8000;
+    const uint LVM_SETEXTENDEDLISTVIEWSTYLE = 0x1036, LVM_INSERTCOLUMNW = 0x1061, LVM_INSERTITEMW = 0x104D,
+        LVM_SETITEMTEXTW = 0x1074, LVM_ENSUREVISIBLE = 0x1013, LVM_SETCOLUMNWIDTH = 0x101E;
+    const uint LVS_EX_FULLROWSELECT = 0x20, LVS_EX_DOUBLEBUFFER = 0x10000;
+    const uint DT_LEFT = 0, DT_RIGHT = 2, DT_SINGLELINE = 0x20, DT_WORDBREAK = 0x10, DT_NOPREFIX = 0x800,
+        DT_END_ELLIPSIS = 0x8000, DT_VCENTER = 4;
+
+    // Windows 11 light palette (COLORREF is 0x00BBGGRR)
+    const uint White = 0xFFFFFF, HeaderBg = 0xF3F3F3, Divider = 0xE5E5E5, TextPrimary = 0x1A1A1A,
+        TextSecondary = 0x5F5F5F, TextTertiary = 0x8A8A8A, Green = 0x0F7B0F, Amber = 0x005D9D, Red = 0x1C2BC4,
+        Accent = 0xB85F00, Gray = 0x8A8A8A;
+
+    static readonly ConcurrentQueue<Action> Queue = new();
+    static IntPtr hwnd, list, button, instance;
+    static IntPtr fontTitle, fontCode, fontBody, fontBodyBold, fontSmall, fontLabel;
+    static uint dpi = 96;
+    static SystemInfo info = null!;
+    static UiState state = UiState.Busy;
+    static string status = "Starting…", code = "", explanation = "";
+    static int rows;
+    static bool ended;
+
+    public static void Create(SystemInfo systemInfo)
+    {
+        info = systemInfo;
+        explanation = "While this window is open, your helper can see this screen, use the mouse and keyboard, and run commands. Everything they do is listed below. Close this window to end remote access.";
+        instance = GetModuleHandleW(IntPtr.Zero);
+
+        var icc = new INITCOMMONCONTROLSEX { dwSize = (uint)sizeof(INITCOMMONCONTROLSEX), dwICC = 0x1 | 0x4000 };
+        InitCommonControlsEx(&icc);
+
+        // The app icon is resource 32512 (ApplicationIcon); fall back to the stock one.
+        var icon = LoadImageW(instance, 32512, 1, 0, 0, 0x40 | 0x8000);
+        if (icon == IntPtr.Zero) icon = LoadImageW(IntPtr.Zero, 32512, 1, 0, 0, 0x40 | 0x8000);
+        var iconSmall = LoadImageW(instance, 32512, 1, 16, 16, 0x8000);
+        fixed (char* cls = ClassName)
+        {
+            var wc = new WNDCLASSEXW
+            {
+                cbSize = (uint)sizeof(WNDCLASSEXW),
+                style = 0x0001 | 0x0002, // CS_VREDRAW | CS_HREDRAW
+                lpfnWndProc = (IntPtr)(delegate* unmanaged<IntPtr, uint, IntPtr, IntPtr, IntPtr>)&WndProc,
+                hInstance = instance,
+                hIcon = icon,
+                hIconSm = iconSmall != IntPtr.Zero ? iconSmall : icon,
+                hCursor = LoadCursorW(IntPtr.Zero, 32512),
+                lpszClassName = (IntPtr)cls,
+            };
+            RegisterClassExW(&wc);
+        }
+
+        hwnd = CreateWindowExW(0, ClassName, "Remote support", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            unchecked((int)0x80000000), unchecked((int)0x80000000), 600, 600, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+        dpi = Math.Max(96, GetDpiForWindow(hwnd));
+        CreateFonts();
+
+        list = CreateWindowExW(0, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER,
+            0, 0, 10, 10, hwnd, IdList, instance, IntPtr.Zero);
+        SetWindowTheme(list, "Explorer", null);
+        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, IntPtr.Zero, (IntPtr)(LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER));
+        AddColumn(0, "Time", 76);
+        AddColumn(1, "Activity", 300);
+        AddColumn(2, "Result", 150);
+
+        button = CreateWindowExW(0, "BUTTON", "End session", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0, 0, 10, 10, hwnd, IdButton, instance, IntPtr.Zero);
+        ApplyFonts();
+        PlaceWindow();
+        ShowWindow(hwnd, 1);
+        SetForegroundWindow(hwnd);
+    }
+
+    public static int Run()
+    {
+        MSG msg;
+        while (GetMessageW(&msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            if (IsDialogMessageW(hwnd, &msg)) continue; // Tab and Enter on the button
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return 0;
+    }
+
+    public static void Post(Action action)
+    {
+        Queue.Enqueue(action);
+        PostMessageW(hwnd, WmAppDrain, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // ---------------------------------------------------------------- state (UI thread)
+
+    public static void SetStatus(UiState s, string text)
+    {
+        if (ended) return;
+        state = s;
+        status = text;
+        SetWindowTextW(hwnd, code.Length > 0 && s == UiState.Ok ? $"Remote support — {code}" : $"Remote support — {text.TrimEnd('…')}");
+        Invalidate();
+    }
+
+    public static void SetSession(string sessionCode)
+    {
+        code = sessionCode;
+        SetStatus(UiState.Ok, "Connected");
+    }
+
+    public static void SetEnded(string text)
+    {
+        state = UiState.Ended;
+        status = "Session ended";
+        explanation = text;
+        ended = true;
+        SetWindowTextW(hwnd, "Remote support — ended");
+        SetWindowTextW(button, "Close");
+        Layout();
+        Invalidate();
+    }
+
+    public static void AddRow(string time, string text, string result)
+    {
+        var index = rows++;
+        fixed (char* t = time)
+        {
+            var item = new LVITEMW { mask = 1, iItem = index, pszText = (IntPtr)t };
+            SendMessageW(list, LVM_INSERTITEMW, IntPtr.Zero, (IntPtr)(&item));
+        }
+        SetCell(index, 1, text);
+        SetCell(index, 2, result);
+        SendMessageW(list, LVM_ENSUREVISIBLE, index, IntPtr.Zero);
+    }
+
+    public static void SetResult(int row, string result)
+    {
+        if (row >= 0 && row < rows) SetCell(row, 2, result);
+    }
+
+    // ---------------------------------------------------------------- window procedure
+
+    [UnmanagedCallersOnly]
+    static IntPtr WndProc(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            switch (msg)
+            {
+                case WmAppDrain:
+                    while (Queue.TryDequeue(out var action)) action();
+                    return IntPtr.Zero;
+                case WM_PAINT:
+                    Paint(h);
+                    return IntPtr.Zero;
+                case WM_ERASEBKGND:
+                    return 1;
+                case WM_SIZE:
+                    Layout();
+                    Invalidate();
+                    return IntPtr.Zero;
+                case WM_GETMINMAXINFO:
+                    var mmi = (MINMAXINFO*)lParam;
+                    mmi->MinTrackSize = new POINT { X = S(460), Y = S(480) };
+                    return IntPtr.Zero;
+                case WM_DPICHANGED:
+                    dpi = (uint)((long)wParam >> 16) & 0xFFFF;
+                    var r = (RECT*)lParam;
+                    CreateFonts();
+                    ApplyFonts();
+                    SetWindowPos(h, IntPtr.Zero, r->Left, r->Top, r->Width, r->Height, 0x0004 | 0x0010);
+                    Layout();
+                    Invalidate();
+                    return IntPtr.Zero;
+                case WM_COMMAND:
+                    if (((long)wParam & 0xFFFF) == IdButton) DestroyWindow(h);
+                    return IntPtr.Zero;
+                case WM_CLOSE:
+                    DestroyWindow(h);
+                    return IntPtr.Zero;
+                case WM_DESTROY:
+                    PostQuitMessage(0);
+                    return IntPtr.Zero;
+            }
+        }
+        catch
+        {
+            // Never let an exception cross into user32.
+        }
+        return DefWindowProcW(h, msg, wParam, lParam);
+    }
+
+    // ---------------------------------------------------------------- layout and painting
+
+    static int S(int dip) => (int)Math.Round(dip * dpi / 96.0);
+
+    static int HeaderHeight = 176;
+
+    static RECT ListRect(RECT client) =>
+        new(S(24), HeaderHeight + S(44), client.Right - S(24), client.Bottom - S(64));
+
+    /// <summary>The header grows with the explanation text, so it never gets cut off.</summary>
+    static int MeasureHeader(RECT client)
+    {
+        var hdc = GetDC(hwnd);
+        var old = SelectObject(hdc, fontBody);
+        var r = new RECT(0, 0, Math.Max(S(120), client.Right - S(56)), 0);
+        DrawTextW(hdc, explanation, explanation.Length, &r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | 0x400 /* DT_CALCRECT */);
+        SelectObject(hdc, old);
+        ReleaseDC(hwnd, hdc);
+        return S(116) + r.Height + S(18);
+    }
+
+    static void Layout()
+    {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HeaderHeight = MeasureHeader(rc);
+        var lr = ListRect(rc);
+        // The list sits inside a 1 px frame painted by the parent.
+        SetWindowPos(list, IntPtr.Zero, lr.Left + 1, lr.Top + 1, Math.Max(10, lr.Width - 2), Math.Max(10, lr.Height - 2), 0x0004);
+        var bw = S(128);
+        var bh = S(34);
+        SetWindowPos(button, IntPtr.Zero, rc.Right - S(24) - bw, rc.Bottom - S(16) - bh, bw, bh, 0x0004);
+        var time = S(76);
+        var result = S(150);
+        var activity = Math.Max(S(120), lr.Width - 2 - time - result - GetSystemMetrics(2) /* SM_CXVSCROLL */ - S(4));
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, time);
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, activity);
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 2, result);
+    }
+
+    static void Paint(IntPtr h)
+    {
+        PAINTSTRUCT ps;
+        var hdc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        var mem = CreateCompatibleDC(hdc);
+        var bmp = CreateCompatibleBitmap(hdc, Math.Max(1, rc.Width), Math.Max(1, rc.Height));
+        var oldBmp = SelectObject(mem, bmp);
+        SetBkMode(mem, 1); // TRANSPARENT
+
+        Fill(mem, rc, White);
+        var header = new RECT(0, 0, rc.Right, HeaderHeight);
+        Fill(mem, header, HeaderBg);
+        Fill(mem, new RECT(0, header.Bottom, rc.Right, header.Bottom + 1), Divider);
+
+        var left = S(28);
+        var right = rc.Right - S(28);
+
+        Text(mem, "Remote support", fontTitle, TextPrimary, new RECT(left, S(20), right - S(170), S(52)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Status light and text
+        var color = state switch
+        {
+            UiState.Ok => Green,
+            UiState.Warn => Amber,
+            UiState.Error => Red,
+            UiState.Ended => Gray,
+            _ => Accent,
+        };
+        var d = S(10);
+        var cy = S(66);
+        Dot(mem, left, cy - d / 2, d, color);
+        Text(mem, status, fontBodyBold, color, new RECT(left + d + S(8), cy - S(12), right - S(170), cy + S(12)), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        // Session code, top right
+        if (code.Length > 0)
+        {
+            Text(mem, "SESSION CODE", fontLabel, TextSecondary, new RECT(right - S(200), S(22), right, S(40)), DT_RIGHT | DT_SINGLELINE);
+            Text(mem, code, fontCode, ended ? TextTertiary : TextPrimary, new RECT(right - S(220), S(38), right, S(76)), DT_RIGHT | DT_SINGLELINE);
+        }
+
+        var who = $"{info.Host}  ·  {info.User}  ·  {(info.Elevated ? "administrator" : "not administrator")}";
+        Text(mem, who, fontSmall, TextSecondary, new RECT(left, S(88), right, S(108)), DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        Text(mem, explanation, fontBody, TextPrimary, new RECT(left, S(116), right, header.Bottom - S(10)), DT_LEFT | DT_WORDBREAK);
+
+        Text(mem, "Activity", fontBodyBold, TextPrimary, new RECT(S(24), header.Bottom + S(14), right, header.Bottom + S(38)), DT_LEFT | DT_SINGLELINE);
+
+        var lr = ListRect(rc);
+        Fill(mem, lr, Divider); // frame; the list covers the inside
+
+        Text(mem, $"shellbridge {Program.Version}", fontSmall, TextTertiary,
+            new RECT(S(24), rc.Bottom - S(50), rc.Right / 2, rc.Bottom - S(16)), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+        BitBlt(hdc, 0, 0, rc.Width, rc.Height, mem, 0, 0, 0x00CC0020);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+    }
+
+    static void Fill(IntPtr hdc, RECT r, uint color)
+    {
+        var brush = CreateSolidBrush(color);
+        FillRect(hdc, &r, brush);
+        DeleteObject(brush);
+    }
+
+    static void Dot(IntPtr hdc, int x, int y, int size, uint color)
+    {
+        var brush = CreateSolidBrush(color);
+        var oldBrush = SelectObject(hdc, brush);
+        var oldPen = SelectObject(hdc, GetStockObject(8)); // NULL_PEN
+        Ellipse(hdc, x, y, x + size + 1, y + size + 1);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(brush);
+    }
+
+    static void Text(IntPtr hdc, string text, IntPtr font, uint color, RECT r, uint format)
+    {
+        var old = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, text, text.Length, &r, format | DT_NOPREFIX);
+        SelectObject(hdc, old);
+    }
+
+    static void Invalidate() => InvalidateRect(hwnd, null, false);
+
+    // ---------------------------------------------------------------- setup helpers
+
+    static void CreateFonts()
+    {
+        foreach (var f in new[] { fontTitle, fontCode, fontBody, fontBodyBold, fontSmall, fontLabel })
+            if (f != IntPtr.Zero) DeleteObject(f);
+        fontTitle = Font(15, 600);
+        fontCode = Font(21, 600);
+        fontBody = Font(10, 400);
+        fontBodyBold = Font(10, 600);
+        fontSmall = Font(9, 400);
+        fontLabel = Font(7.5, 600);
+    }
+
+    static IntPtr Font(double points, int weight) =>
+        CreateFontW(-(int)Math.Round(points * dpi / 72.0), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+
+    static void ApplyFonts()
+    {
+        SendMessageW(list, WM_SETFONT, fontBody, 1);
+        SendMessageW(button, WM_SETFONT, fontBody, 1);
+    }
+
+    static void PlaceWindow()
+    {
+        const uint style = WS_OVERLAPPEDWINDOW;
+        var r = new RECT(0, 0, S(600), S(620));
+        AdjustWindowRectExForDpi(&r, style, false, 0, dpi);
+        var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+        GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &mi);
+        var w = Math.Min(r.Width, mi.rcWork.Width);
+        var h = Math.Min(r.Height, mi.rcWork.Height);
+        SetWindowPos(hwnd, IntPtr.Zero, mi.rcWork.Left + (mi.rcWork.Width - w) / 2, mi.rcWork.Top + (mi.rcWork.Height - h) / 2, w, h, 0x0004);
+        Layout();
+    }
+
+    static void AddColumn(int index, string title, int width)
+    {
+        fixed (char* t = title)
+        {
+            var col = new LVCOLUMNW { mask = 0x1 | 0x2 | 0x4 | 0x8, cx = S(width), pszText = (IntPtr)t, iSubItem = index };
+            SendMessageW(list, LVM_INSERTCOLUMNW, index, (IntPtr)(&col));
+        }
+    }
+
+    static void SetCell(int row, int column, string text)
+    {
+        fixed (char* t = text)
+        {
+            var item = new LVITEMW { mask = 1, iItem = row, iSubItem = column, pszText = (IntPtr)t };
+            SendMessageW(list, LVM_SETITEMTEXTW, row, (IntPtr)(&item));
+        }
+    }
+}

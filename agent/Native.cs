@@ -9,23 +9,9 @@ static partial class Native
 {
     const uint EsContinuous = 0x80000000;
     const uint EsSystemRequired = 0x00000001;
-    const int StdInputHandle = -10;
-    const uint EnableQuickEditMode = 0x0040;
-    const uint EnableExtendedFlags = 0x0080;
 
     /// <summary>Keeps the PC from sleeping while the session is open (this thread's lifetime).</summary>
     public static void KeepAwake() => SetThreadExecutionState(EsContinuous | EsSystemRequired);
-
-    /// <summary>
-    /// A click in a console window with QuickEdit on starts a selection and blocks every
-    /// write to the console until it ends, which would stall the agent.
-    /// </summary>
-    public static void DisableQuickEdit()
-    {
-        var h = GetStdHandle(StdInputHandle);
-        if (h == IntPtr.Zero || h == new IntPtr(-1) || !GetConsoleMode(h, out var mode)) return;
-        SetConsoleMode(h, (mode & ~EnableQuickEditMode) | EnableExtendedFlags);
-    }
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     internal static partial IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
@@ -45,17 +31,6 @@ static partial class Native
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool CloseHandle(IntPtr handle);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial IntPtr GetStdHandle(int which);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetConsoleMode(IntPtr handle, out uint mode);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetConsoleMode(IntPtr handle, uint mode);
 
     [LibraryImport("kernel32.dll")]
     private static partial uint SetThreadExecutionState(uint flags);

@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -11,11 +10,11 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.1.0";
 
-    static async Task<int> Main(string[] args)
+    static int Main(string[] args)
     {
-        Native.KeepAwake(); // on the main thread, which lives as long as the agent
+        Native.KeepAwake(); // on the main (UI) thread, which lives as long as the agent
 
         // The relay address and agent key are built in (agent/build.ps1); --relay and --key override them.
         var relay = BuildSetting("Shellbridge.Relay");
@@ -26,32 +25,33 @@ static class Program
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
         }
 
-        Ui.Init();
-        if (!Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) || relayUri.Scheme is not ("wss" or "ws") || string.IsNullOrWhiteSpace(key))
-        {
-            Ui.Line("No relay is configured. Build with agent/build.ps1 -Relay wss://… -AgentKey …, or run with --relay wss://… --key ….", ConsoleColor.Red);
-            Ui.WaitForEnter();
-            return 2;
-        }
         var info = SystemInfo.Read();
-        Ui.Banner(info);
-        Ui.Line("Starting PowerShell…");
+        MainWindow.Create(info);
+        if (!Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) || relayUri.Scheme is not ("wss" or "ws") || string.IsNullOrWhiteSpace(key))
+            Ui.Fail("Not configured", "No relay is configured. Build with agent/build.ps1 -Relay wss://… -AgentKey …, or run with --relay wss://… --key ….");
+        else
+            _ = Task.Run(() => RunAsync(relayUri, key, info));
 
-        using var ps = new PowerShellHost();
+        var code = MainWindow.Run();
+        // Closing the window ends access: exiting closes the job that holds PowerShell.
+        Environment.Exit(code);
+        return code;
+    }
+
+    static async Task RunAsync(Uri relay, string key, SystemInfo info)
+    {
+        Ui.Status(UiState.Busy, "Starting…");
+        var ps = new PowerShellHost();
         try
         {
             await ps.StartAsync();
         }
         catch (Exception e)
         {
-            Ui.Line("Could not start PowerShell: " + e.Message, ConsoleColor.Red);
-            Ui.WaitForEnter();
-            return 1;
+            Ui.Fail("PowerShell could not start", e.Message);
+            return;
         }
-
-        await new Agent(relayUri, key, ps, info with { PowerShell = ps.Version }).RunAsync();
-        Ui.WaitForEnter();
-        return 0;
+        await new Agent(relay, key, ps, info with { PowerShell = ps.Version }).RunAsync();
     }
 
     static string BuildSetting(string name) =>
@@ -97,9 +97,11 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
 
     readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
     readonly SemaphoreSlim sendLock = new(1, 1);
+    readonly SemaphoreSlim screenLock = new(1, 1);
     string sid = NewSid();
     ClientWebSocket? ws;
     bool everConnected;
+    string? lastProblem;
     volatile bool ended;
 
     static string NewSid() =>
@@ -117,6 +119,7 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
             socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
             ws = socket;
             var welcomed = false;
+            Ui.Status(UiState.Busy, everConnected ? "Reconnecting…" : "Connecting…");
             try
             {
                 using (var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
@@ -126,14 +129,17 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
             }
             catch (Exception e) when (!ended)
             {
-                Ui.Line("Cannot reach the server: " + Describe(e), ConsoleColor.Yellow);
+                var problem = Describe(e);
+                Ui.Status(UiState.Warn, "Can't reach the server, retrying…");
+                if (problem != lastProblem) Ui.Activity("Can't reach the server: " + problem, "retrying");
+                lastProblem = problem;
             }
             if (ended) break;
             if (welcomed)
             {
                 delay = 1;
-                Ui.Line("Connection lost. Reconnecting…", ConsoleColor.Yellow);
-                Ui.Title("Remote support — reconnecting");
+                Ui.Status(UiState.Warn, "Connection lost, reconnecting…");
+                Ui.Activity("Connection lost", "reconnecting");
             }
             await Task.Delay(TimeSpan.FromSeconds(delay));
             delay = Math.Min(delay * 2, 30);
@@ -152,6 +158,11 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         w.WriteBoolean("elevated", info.Elevated);
         w.WriteString("ps", info.PowerShell);
         w.WriteString("agent", Program.Version);
+        w.WriteStartArray("caps");
+        w.WriteStringValue("exec");
+        w.WriteStringValue("screen");
+        w.WriteStringValue("input");
+        w.WriteEndArray();
     });
 
     /// <summary>Reads messages until the socket closes; returns whether the relay welcomed us.</summary>
@@ -175,32 +186,40 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
             using var doc = JsonDocument.Parse(message.ToArray());
             var m = doc.RootElement;
             var type = m.TryGetProperty("t", out var t) ? t.GetString() : null;
+            var id = m.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
             switch (type)
             {
                 case "welcome":
                     welcomed = true;
+                    lastProblem = null;
                     sid = m.GetProperty("sid").GetString() ?? sid;
-                    Ui.Line(everConnected ? "Reconnected." : $"Connected. Session code: {Display(sid)}", ConsoleColor.Green);
-                    Ui.Title($"Remote support — connected ({Display(sid)})");
+                    Ui.Session(Display(sid));
+                    Ui.Activity(everConnected ? "Reconnected" : "Connected to the server", "");
                     everConnected = true;
                     break;
                 case "error":
                     var code = m.TryGetProperty("code", out var c) ? c.GetString() : null;
                     if (code == "sid_taken") sid = NewSid();
-                    else Ui.Line("The server refused the connection: " + (m.TryGetProperty("message", out var msg) ? msg.GetString() : code), ConsoleColor.Red);
+                    else Ui.Fail("Refused by the server", "The server refused the connection: " + (m.TryGetProperty("message", out var msg) ? msg.GetString() : code));
                     break;
-                case "exec":
-                    var id = m.GetProperty("id").GetString()!;
+                case "exec" when id is not null:
                     var cmd = m.GetProperty("cmd").GetString() ?? "";
-                    var timeout = m.TryGetProperty("timeout", out var to) && to.TryGetInt32(out var ti) ? ti : 120;
+                    var timeout = Int(m, "timeout") ?? 120;
                     _ = Task.Run(() => Exec(id, cmd, timeout));
                     break;
-                case "reset":
-                    var rid = m.GetProperty("id").GetString()!;
-                    _ = Task.Run(() => Reset(rid));
+                case "reset" when id is not null:
+                    _ = Task.Run(() => Reset(id));
+                    break;
+                case "screenshot" when id is not null:
+                    var req = new CaptureRequest(Int(m, "monitor"), Int(m, "x"), Int(m, "y"), Int(m, "width"), Int(m, "height"), Int(m, "maxWidth") ?? 1280);
+                    _ = Task.Run(() => Screenshot(id, req));
+                    break;
+                case "input" when id is not null:
+                    var action = m.Clone();
+                    _ = Task.Run(() => Input(id, action));
                     break;
                 case "end":
-                    await End(m.TryGetProperty("id", out var eid) ? eid.GetString() : null, socket);
+                    await End(id, socket);
                     return welcomed;
             }
         }
@@ -209,48 +228,153 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
 
     async Task Exec(string id, string cmd, int timeout)
     {
-        Ui.Command(cmd);
+        var row = Ui.Activity("> " + cmd, "running…");
         var r = await ps.ExecAsync(cmd, timeout);
-        Ui.Result(r);
-        try
+        var secs = $"{r.DurationMs / 1000.0:0.0} s";
+        Ui.Result(row, r.TimedOut ? $"time limit, {secs}" : r.Note is not null ? $"restarted, {secs}" : r.HadErrors ? $"errors, {secs}" : $"done, {secs}");
+        await TrySend(w =>
         {
-            await Send(w =>
-            {
-                w.WriteString("t", "result");
-                w.WriteString("id", id);
-                w.WriteString("output", r.Output);
-                w.WriteBoolean("hadErrors", r.HadErrors);
-                if (r.ExitCode is int x) w.WriteNumber("exitCode", x);
-                else w.WriteNull("exitCode");
-                w.WriteNumber("durationMs", r.DurationMs);
-                w.WriteBoolean("timedOut", r.TimedOut);
-                w.WriteBoolean("truncated", r.Truncated);
-                if (r.Note is not null) w.WriteString("note", r.Note);
-            });
-        }
-        catch (Exception e)
-        {
-            Ui.Detail("could not send the result: " + Describe(e), ConsoleColor.Yellow);
-        }
+            w.WriteString("t", "result");
+            w.WriteString("id", id);
+            w.WriteString("output", r.Output);
+            w.WriteBoolean("hadErrors", r.HadErrors);
+            if (r.ExitCode is int x) w.WriteNumber("exitCode", x);
+            else w.WriteNull("exitCode");
+            w.WriteNumber("durationMs", r.DurationMs);
+            w.WriteBoolean("timedOut", r.TimedOut);
+            w.WriteBoolean("truncated", r.Truncated);
+            if (r.Note is not null) w.WriteString("note", r.Note);
+        });
     }
 
     async Task Reset(string id)
     {
         await ps.ResetAsync();
-        Ui.Line("PowerShell was restarted by the helper.", ConsoleColor.DarkGray);
+        Ui.Activity("Restarted PowerShell", "done");
+        await TrySend(w =>
+        {
+            w.WriteString("t", "reset_done");
+            w.WriteString("id", id);
+            w.WriteString("note", $"PowerShell restarted (version {ps.Version}).");
+        });
+    }
+
+    async Task Screenshot(string id, CaptureRequest req)
+    {
+        await screenLock.WaitAsync();
         try
         {
-            await Send(w =>
+            var shot = ScreenCapture.Capture(req);
+            Ui.Activity("Viewed the screen", $"{shot.ImageWidth}×{shot.ImageHeight}");
+            await TrySend(w =>
             {
-                w.WriteString("t", "reset_done");
+                w.WriteString("t", "shot");
                 w.WriteString("id", id);
-                w.WriteString("note", $"PowerShell restarted (version {ps.Version}).");
+                w.WriteBoolean("ok", true);
+                w.WriteBase64String("png", shot.Png);
+                w.WriteNumber("x", shot.X);
+                w.WriteNumber("y", shot.Y);
+                w.WriteNumber("width", shot.Width);
+                w.WriteNumber("height", shot.Height);
+                w.WriteNumber("imageWidth", shot.ImageWidth);
+                w.WriteNumber("imageHeight", shot.ImageHeight);
+                w.WriteStartObject("cursor");
+                w.WriteNumber("x", shot.CursorX);
+                w.WriteNumber("y", shot.CursorY);
+                w.WriteEndObject();
+                w.WriteStartArray("monitors");
+                foreach (var mon in shot.Monitors)
+                {
+                    w.WriteStartObject();
+                    w.WriteNumber("x", mon.X);
+                    w.WriteNumber("y", mon.Y);
+                    w.WriteNumber("width", mon.Width);
+                    w.WriteNumber("height", mon.Height);
+                    w.WriteBoolean("primary", mon.Primary);
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
             });
         }
-        catch
+        catch (Exception e)
         {
-            // The relay times the request out.
+            Ui.Activity("Tried to view the screen", "failed");
+            await TrySend(w =>
+            {
+                w.WriteString("t", "shot");
+                w.WriteString("id", id);
+                w.WriteBoolean("ok", false);
+                w.WriteString("error", e.Message);
+            });
         }
+        finally
+        {
+            screenLock.Release();
+        }
+    }
+
+    async Task Input(string id, JsonElement m)
+    {
+        await screenLock.WaitAsync();
+        string? error = null;
+        var action = m.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
+        try
+        {
+            int X() => Int(m, "x") ?? throw new ArgumentException("x is required");
+            int Y() => Int(m, "y") ?? throw new ArgumentException("y is required");
+            var button = m.TryGetProperty("button", out var b) ? b.GetString() ?? "left" : "left";
+            switch (action)
+            {
+                case "click":
+                    var count = Int(m, "count") ?? 1;
+                    InputSim.Click(X(), Y(), button, count);
+                    Ui.Activity($"{(count == 2 ? "Double-clicked" : button == "right" ? "Right-clicked" : "Clicked")} at {X()}, {Y()}", "done");
+                    break;
+                case "move":
+                    InputSim.Move(X(), Y());
+                    Ui.Activity($"Moved the mouse to {X()}, {Y()}", "done");
+                    break;
+                case "drag":
+                    var x2 = Int(m, "x2") ?? throw new ArgumentException("x2 is required");
+                    var y2 = Int(m, "y2") ?? throw new ArgumentException("y2 is required");
+                    InputSim.Drag(X(), Y(), x2, y2, button);
+                    Ui.Activity($"Dragged from {X()}, {Y()} to {x2}, {y2}", "done");
+                    break;
+                case "scroll":
+                    var amount = Int(m, "amount") ?? -3;
+                    var horizontal = m.TryGetProperty("horizontal", out var hz) && hz.ValueKind == JsonValueKind.True;
+                    InputSim.Scroll(X(), Y(), amount, horizontal);
+                    Ui.Activity($"Scrolled {(horizontal ? (amount > 0 ? "right" : "left") : (amount > 0 ? "up" : "down"))} at {X()}, {Y()}", "done");
+                    break;
+                case "type":
+                    var text = m.TryGetProperty("text", out var tx) ? tx.GetString() ?? "" : "";
+                    InputSim.Type(text);
+                    Ui.Activity($"Typed \"{(text.Length > 60 ? text[..59] + "…" : text)}\"", "done");
+                    break;
+                case "key":
+                    var keys = m.TryGetProperty("keys", out var k) ? k.GetString() ?? "" : "";
+                    Ui.Activity($"Pressed {InputSim.Keys(keys)}", "done");
+                    break;
+                default:
+                    throw new ArgumentException($"unknown input action '{action}'");
+            }
+        }
+        catch (Exception e)
+        {
+            error = e.Message;
+            Ui.Activity($"Tried to {action}", "failed");
+        }
+        finally
+        {
+            screenLock.Release();
+        }
+        await TrySend(w =>
+        {
+            w.WriteString("t", "input_done");
+            w.WriteString("id", id);
+            w.WriteBoolean("ok", error is null);
+            if (error is not null) w.WriteString("error", error);
+        });
     }
 
     async Task End(string? id, ClientWebSocket socket)
@@ -258,18 +382,11 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         ended = true;
         if (id is not null)
         {
-            try
+            await TrySend(w =>
             {
-                await Send(w =>
-                {
-                    w.WriteString("t", "end_ack");
-                    w.WriteString("id", id);
-                });
-            }
-            catch
-            {
-                // Closing anyway.
-            }
+                w.WriteString("t", "end_ack");
+                w.WriteString("id", id);
+            });
         }
         try
         {
@@ -280,8 +397,23 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
             // Already closed.
         }
         ps.Dispose();
-        Ui.Line("The helper ended the session. Remote access is off; you can close this window.", ConsoleColor.Green);
-        Ui.Title("Remote support — ended");
+        Ui.Activity("Your helper ended the session", "");
+        Ui.Ended("Your helper ended the session. Remote access is off, and nothing is left running. You can close this window.");
+    }
+
+    static int? Int(JsonElement m, string name) =>
+        m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
+
+    async Task TrySend(Action<Utf8JsonWriter> write)
+    {
+        try
+        {
+            await Send(write);
+        }
+        catch (Exception e)
+        {
+            Ui.Activity("Could not send a reply: " + Describe(e), "lost");
+        }
     }
 
     async Task Send(Action<Utf8JsonWriter> write)
@@ -310,111 +442,5 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
     {
         while (e.InnerException is not null) e = e.InnerException;
         return e.Message;
-    }
-}
-
-static class Ui
-{
-    static readonly object Gate = new();
-    const int Indent = 12;
-
-    public static void Init()
-    {
-        try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
-        try { Native.DisableQuickEdit(); } catch { }
-        Title("Remote support");
-    }
-
-    public static void Title(string text)
-    {
-        try { Console.Title = text; } catch { }
-    }
-
-    public static void Banner(SystemInfo info)
-    {
-        var rule = "  " + new string('─', 64);
-        lock (Gate)
-        {
-            Console.WriteLine();
-            Write("  Remote support", ConsoleColor.Cyan);
-            Console.WriteLine($"  · shellbridge {Program.Version}");
-            Console.WriteLine(rule);
-            Console.WriteLine($"  This PC:  {info.Host} · {info.User} · {(info.Elevated ? "administrator" : "not administrator")}");
-            Console.WriteLine();
-            Console.WriteLine("  While this window is open, your helper can run commands on this PC.");
-            Console.WriteLine("  Every command appears below. Close this window to end remote access.");
-            Console.WriteLine(rule);
-        }
-    }
-
-    public static void Line(string text, ConsoleColor? color = null)
-    {
-        lock (Gate)
-        {
-            Console.Write($"  {DateTime.Now:HH:mm:ss}  ");
-            Write(text, color);
-            Console.WriteLine();
-        }
-    }
-
-    public static void Detail(string text, ConsoleColor? color = null)
-    {
-        lock (Gate)
-        {
-            Console.Write(new string(' ', Indent));
-            Write(text, color);
-            Console.WriteLine();
-        }
-    }
-
-    public static void Command(string cmd)
-    {
-        var lines = cmd.Trim().Split('\n');
-        var first = lines[0].TrimEnd('\r');
-        if (first.Length > 100) first = first[..99] + "…";
-        Line("> " + first + (lines.Length > 1 ? $"   (+{lines.Length - 1} more lines)" : ""), ConsoleColor.White);
-    }
-
-    public static void Result(ExecResult r)
-    {
-        var secs = $"{r.DurationMs / 1000.0:0.0} s";
-        if (r.TimedOut) Detail($"stopped at the time limit ({secs}); PowerShell restarted", ConsoleColor.Yellow);
-        else if (r.Note is not null) Detail($"{(r.HadErrors ? "finished with errors" : "done")} · {secs} · PowerShell restarted", ConsoleColor.Yellow);
-        else if (r.HadErrors) Detail($"finished with errors · {secs}", ConsoleColor.Yellow);
-        else Detail($"done · {secs}", ConsoleColor.DarkGray);
-    }
-
-    public static void WaitForEnter()
-    {
-        try
-        {
-            Console.WriteLine();
-            Console.WriteLine("  Press Enter to close.");
-            Console.ReadLine();
-        }
-        catch
-        {
-            // No console input.
-        }
-    }
-
-    static void Write(string text, ConsoleColor? color)
-    {
-        if (color is not { } c)
-        {
-            Console.Write(text);
-            return;
-        }
-        try
-        {
-            var old = Console.ForegroundColor;
-            Console.ForegroundColor = c;
-            Console.Write(text);
-            Console.ForegroundColor = old;
-        }
-        catch
-        {
-            Console.Write(text);
-        }
     }
 }

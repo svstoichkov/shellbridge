@@ -1,0 +1,264 @@
+using System.ComponentModel;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using static Shellbridge.Win32;
+
+namespace Shellbridge;
+
+sealed record MonitorInfo(int X, int Y, int Width, int Height, bool Primary);
+
+sealed record CaptureRequest(int? Monitor, int? X, int? Y, int? Width, int? Height, int MaxWidth);
+
+sealed record Screenshot(byte[] Png, int X, int Y, int Width, int Height, int ImageWidth, int ImageHeight,
+    int CursorX, int CursorY, IReadOnlyList<MonitorInfo> Monitors);
+
+/// <summary>
+/// Screen capture in physical pixels (the process is per-monitor DPI aware), so screenshot
+/// coordinates and input coordinates are the same virtual-desktop pixels.
+/// </summary>
+static unsafe class ScreenCapture
+{
+    const uint SrcCopy = 0x00CC0020, CaptureBlt = 0x40000000;
+
+    public static (int X, int Y, int Width, int Height) VirtualScreen() =>
+        (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
+
+    /// <summary>Monitors, primary first.</summary>
+    public static List<MonitorInfo> Monitors()
+    {
+        var list = new List<MonitorInfo>();
+        var handle = GCHandle.Alloc(list);
+        try
+        {
+            EnumDisplayMonitors(IntPtr.Zero, null, &OnMonitor, GCHandle.ToIntPtr(handle));
+        }
+        finally
+        {
+            handle.Free();
+        }
+        return list.OrderByDescending(m => m.Primary).ToList();
+    }
+
+    [UnmanagedCallersOnly]
+    static int OnMonitor(IntPtr monitor, IntPtr hdc, RECT* clip, IntPtr data)
+    {
+        var list = (List<MonitorInfo>)GCHandle.FromIntPtr(data).Target!;
+        var mi = new MONITORINFO { cbSize = (uint)sizeof(MONITORINFO) };
+        if (GetMonitorInfoW(monitor, &mi))
+            list.Add(new MonitorInfo(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Width, mi.rcMonitor.Height, (mi.dwFlags & 1) != 0));
+        return 1;
+    }
+
+    public static Screenshot Capture(CaptureRequest req)
+    {
+        Desktop.EnsureInteractive();
+        var monitors = Monitors();
+        var (vx, vy, vw, vh) = VirtualScreen();
+
+        int x, y, w, h;
+        if (req.Width is > 0 && req.Height is > 0)
+        {
+            x = Math.Clamp(req.X ?? vx, vx, vx + vw - 1);
+            y = Math.Clamp(req.Y ?? vy, vy, vy + vh - 1);
+            w = Math.Min(req.Width.Value, vx + vw - x);
+            h = Math.Min(req.Height.Value, vy + vh - y);
+        }
+        else if (req.Monitor == -1)
+        {
+            (x, y, w, h) = (vx, vy, vw, vh);
+        }
+        else
+        {
+            var index = req.Monitor ?? 0;
+            if (index < 0 || index >= monitors.Count)
+                throw new ArgumentException($"There is no monitor {index}: this PC has {monitors.Count} (0 is the primary; -1 captures all).");
+            var m = monitors[index];
+            (x, y, w, h) = (m.X, m.Y, m.Width, m.Height);
+        }
+
+        var scale = Math.Min(1.0, Math.Max(64, req.MaxWidth) / (double)w);
+        var iw = Math.Max(1, (int)Math.Round(w * scale));
+        var ih = Math.Max(1, (int)Math.Round(h * scale));
+
+        var screen = GetDC(IntPtr.Zero);
+        var mem = CreateCompatibleDC(screen);
+        var bmi = new BITMAPINFO
+        {
+            Header = new BITMAPINFOHEADER
+            {
+                biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = iw, biHeight = -ih, biPlanes = 1, biBitCount = 32,
+            },
+        };
+        IntPtr bits;
+        var dib = CreateDIBSection(mem, &bmi, 0, &bits, IntPtr.Zero, 0);
+        var old = SelectObject(mem, dib);
+        try
+        {
+            if (dib == IntPtr.Zero) throw new Win32Exception("could not allocate the screenshot bitmap");
+            bool ok;
+            if (iw == w && ih == h)
+            {
+                ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SrcCopy | CaptureBlt);
+            }
+            else
+            {
+                SetStretchBltMode(mem, 4); // HALFTONE
+                SetBrushOrgEx(mem, 0, 0, null);
+                ok = StretchBlt(mem, 0, 0, iw, ih, screen, x, y, w, h, SrcCopy | CaptureBlt);
+            }
+            if (!ok) throw new InvalidOperationException("Windows refused the screen capture (the screen may be locked).");
+
+            var ci = new CURSORINFO { cbSize = (uint)sizeof(CURSORINFO) };
+            var hasCursor = GetCursorInfo(&ci) && (ci.flags & 1) != 0;
+            if (hasCursor) DrawCursor(mem, ci, x, y, scale);
+
+            GdiFlush();
+            var png = Png.EncodeBgra(new ReadOnlySpan<byte>((void*)bits, iw * ih * 4), iw, ih);
+            return new Screenshot(png, x, y, w, h, iw, ih, ci.ptScreenPos.X, ci.ptScreenPos.Y, monitors);
+        }
+        finally
+        {
+            SelectObject(mem, old);
+            if (dib != IntPtr.Zero) DeleteObject(dib);
+            DeleteDC(mem);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
+    static void DrawCursor(IntPtr hdc, CURSORINFO ci, int x, int y, double scale)
+    {
+        int hx = 0, hy = 0;
+        ICONINFO ii;
+        if (GetIconInfo(ci.hCursor, &ii))
+        {
+            hx = (int)ii.xHotspot;
+            hy = (int)ii.yHotspot;
+            if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+            if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+        }
+        var cx = (int)Math.Round((ci.ptScreenPos.X - x) * scale) - hx;
+        var cy = (int)Math.Round((ci.ptScreenPos.Y - y) * scale) - hy;
+        DrawIconEx(hdc, cx, cy, ci.hCursor, 0, 0, 0, IntPtr.Zero, 3); // DI_NORMAL
+    }
+}
+
+/// <summary>Checks that the normal desktop is showing, not the UAC prompt, lock screen or sign-in screen.</summary>
+static unsafe class Desktop
+{
+    public const string SecureMessage =
+        "The PC is showing a secure screen (a UAC prompt, the lock screen or the sign-in screen), which cannot be seen or controlled remotely. Ask the person at the PC to deal with it.";
+
+    public static void EnsureInteractive()
+    {
+        var desk = OpenInputDesktop(0, false, 0x0001); // DESKTOP_READOBJECTS
+        if (desk == IntPtr.Zero) throw new InvalidOperationException(SecureMessage);
+        try
+        {
+            var name = stackalloc char[64];
+            uint needed;
+            if (GetUserObjectInformationW(desk, 2, name, 128, &needed)) // UOI_NAME
+            {
+                var s = new string(name);
+                if (!s.Equals("Default", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException(SecureMessage);
+            }
+        }
+        finally
+        {
+            CloseDesktop(desk);
+        }
+    }
+}
+
+/// <summary>Minimal PNG encoder: 8-bit RGB, per-row Sub/Up filter, zlib from the BCL.</summary>
+static class Png
+{
+    static readonly uint[] CrcTable = BuildCrcTable();
+
+    public static byte[] EncodeBgra(ReadOnlySpan<byte> bgra, int width, int height)
+    {
+        var stride = width * 3;
+        var filtered = new byte[(stride + 1) * height];
+        var prev = new byte[stride];
+        var cur = new byte[stride];
+        for (var y = 0; y < height; y++)
+        {
+            var src = bgra.Slice(y * width * 4, width * 4);
+            for (int i = 0, o = 0; i < src.Length; i += 4, o += 3)
+            {
+                cur[o] = src[i + 2];
+                cur[o + 1] = src[i + 1];
+                cur[o + 2] = src[i];
+            }
+            // Pick Sub or Up, whichever leaves smaller values (the usual heuristic).
+            long sumSub = 0, sumUp = 0;
+            for (var i = 0; i < stride; i++)
+            {
+                int sub = (sbyte)(cur[i] - (i >= 3 ? cur[i - 3] : 0));
+                int up = (sbyte)(cur[i] - prev[i]);
+                sumSub += sub < 0 ? -sub : sub;
+                sumUp += up < 0 ? -up : up;
+            }
+            var row = y * (stride + 1);
+            var useUp = y > 0 && sumUp < sumSub;
+            filtered[row] = (byte)(useUp ? 2 : 1);
+            for (var i = 0; i < stride; i++)
+                filtered[row + 1 + i] = (byte)(cur[i] - (useUp ? prev[i] : (i >= 3 ? cur[i - 3] : 0)));
+            (prev, cur) = (cur, prev);
+        }
+
+        using var ms = new MemoryStream();
+        ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        var ihdr = new byte[13];
+        WriteBE(ihdr, 0, (uint)width);
+        WriteBE(ihdr, 4, (uint)height);
+        ihdr[8] = 8;  // bit depth
+        ihdr[9] = 2;  // truecolor RGB
+        Chunk(ms, "IHDR", ihdr);
+        using (var idat = new MemoryStream())
+        {
+            using (var z = new ZLibStream(idat, CompressionLevel.Fastest, leaveOpen: true)) z.Write(filtered);
+            Chunk(ms, "IDAT", idat.ToArray());
+        }
+        Chunk(ms, "IEND", []);
+        return ms.ToArray();
+    }
+
+    static void Chunk(Stream s, string type, byte[] data)
+    {
+        var header = new byte[8];
+        WriteBE(header, 0, (uint)data.Length);
+        for (var i = 0; i < 4; i++) header[4 + i] = (byte)type[i];
+        s.Write(header);
+        s.Write(data);
+        var crc = Crc(Crc(0xFFFFFFFF, header.AsSpan(4, 4)), data) ^ 0xFFFFFFFF;
+        var tail = new byte[4];
+        WriteBE(tail, 0, crc);
+        s.Write(tail);
+    }
+
+    static uint Crc(uint crc, ReadOnlySpan<byte> data)
+    {
+        foreach (var b in data) crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        return crc;
+    }
+
+    static uint[] BuildCrcTable()
+    {
+        var t = new uint[256];
+        for (uint n = 0; n < 256; n++)
+        {
+            var c = n;
+            for (var k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1;
+            t[n] = c;
+        }
+        return t;
+    }
+
+    static void WriteBE(byte[] b, int offset, uint v)
+    {
+        b[offset] = (byte)(v >> 24);
+        b[offset + 1] = (byte)(v >> 16);
+        b[offset + 2] = (byte)(v >> 8);
+        b[offset + 3] = (byte)v;
+    }
+}

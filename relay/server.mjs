@@ -1,6 +1,7 @@
 // shellbridge relay. The portable agent (shellbridge.exe) started on a PC connects
 // out to /agent over WebSocket and keeps the connection while its window is open;
-// the operator lists those PCs and runs PowerShell on them through /api.
+// the operator lists those PCs, runs PowerShell on them and sees and controls their
+// screen through /api.
 // Expose only /agent and the download publicly; keep /api private (see README).
 import http from 'node:http';
 import fs from 'node:fs';
@@ -23,7 +24,7 @@ const HELLO_TIMEOUT_MS = 10_000;
 const PING_MS = 25_000;
 const SID_RE = /^[A-Z0-9]{4,12}$/;
 
-/** sid -> { ws, info, secret, ip, connectedAt, lastSeen, busy, pending: Map<id, {resolve, reject, timer}> } */
+/** sid -> { ws, info, secret, ip, connectedAt, lastSeen, busy, uiBusy, pending: Map<id, {resolve, reject, timer}> } */
 const sessions = new Map();
 
 function secret(name) {
@@ -70,6 +71,7 @@ function failPending(session, message) {
   }
   session.pending.clear();
   session.busy = false;
+  session.uiBusy = false;
 }
 
 /** Sends a request to the agent and resolves with its reply (matched by id). */
@@ -94,6 +96,7 @@ function publicInfo(sid, s) {
     elevated: s.info.elevated,
     ps: s.info.ps,
     agent: s.info.agent,
+    caps: s.info.caps,
     ip: s.ip,
     connectedAt: s.connectedAt,
     lastSeen: s.lastSeen,
@@ -163,10 +166,13 @@ wss.on('connection', (ws, req) => {
           elevated: Boolean(msg.elevated),
           ps: String(msg.ps || ''),
           agent: String(msg.agent || ''),
+          // Agents before 1.1 send no caps and can only run commands.
+          caps: Array.isArray(msg.caps) ? msg.caps.map(String) : ['exec'],
         },
         connectedAt: existing ? existing.connectedAt : now,
         lastSeen: now,
         busy: false,
+        uiBusy: false,
         pending: new Map(),
       });
       send(ws, { t: 'welcome', sid });
@@ -177,7 +183,8 @@ wss.on('connection', (ws, req) => {
     const s = sid && sessions.get(sid);
     if (!s || s.ws !== ws) return;
     s.lastSeen = new Date().toISOString();
-    if ((msg.t === 'result' || msg.t === 'reset_done' || msg.t === 'end_ack') && s.pending.has(msg.id)) {
+    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done'];
+    if (replies.includes(msg.t) && s.pending.has(msg.id)) {
       const p = s.pending.get(msg.id);
       s.pending.delete(msg.id);
       clearTimeout(p.timer);
@@ -263,7 +270,7 @@ async function handleApi(req, res, url) {
     return json(res, 200, [...sessions].map(([sid, s]) => publicInfo(sid, s)));
   }
 
-  const m = /^\/api\/sessions\/([^/]+)\/(exec|reset|end)$/.exec(url.pathname);
+  const m = /^\/api\/sessions\/([^/]+)\/(exec|reset|end|screenshot|input)$/.exec(url.pathname);
   if (!m || req.method !== 'POST') return json(res, 404, { error: 'not found' });
   const sid = normalizeSid(decodeURIComponent(m[1]));
   const s = sessions.get(sid);
@@ -305,6 +312,8 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (action === 'screenshot' || action === 'input') return handleScreen(req, res, sid, s, action);
+
   if (action === 'reset') {
     if (s.busy) return json(res, 409, { error: 'a command is running; it is stopped by its timeout' });
     s.busy = true;
@@ -327,6 +336,55 @@ async function handleApi(req, res, url) {
   }
   log('end', displaySid(sid), s.info.host);
   return json(res, 200, { note: 'session ended' });
+}
+
+const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key'];
+
+/** Screenshots and mouse/keyboard input: one at a time per session, alongside a running command. */
+async function handleScreen(req, res, sid, s, action) {
+  const cap = action === 'screenshot' ? 'screen' : 'input';
+  if (!s.info.caps.includes(cap)) {
+    const what = action === 'screenshot' ? 'take screenshots' : 'control the mouse and keyboard';
+    return json(res, 400, { error: `this agent (version ${s.info.agent || 'unknown'}) cannot ${what}; it needs shellbridge 1.1 or later` });
+  }
+  let body;
+  try {
+    const text = await readBody(req, 1024 * 1024);
+    body = text.trim() ? JSON.parse(text) : {};
+  } catch (e) {
+    return json(res, 400, { error: `the body must be JSON (${e.message})` });
+  }
+  const num = (k) => (Number.isFinite(body[k]) ? Math.round(body[k]) : undefined);
+  if (s.uiBusy) return json(res, 409, { error: 'another screen action is in progress in this session' });
+  s.uiBusy = true;
+  try {
+    if (action === 'screenshot') {
+      const r = await request(s, { t: 'screenshot', monitor: num('monitor'), x: num('x'), y: num('y'), width: num('width'), height: num('height'), maxWidth: num('maxWidth') }, 60_000);
+      if (!r.ok) {
+        log('screenshot failed', displaySid(sid), r.error);
+        return json(res, 422, { error: r.error || 'screenshot failed' });
+      }
+      log('screenshot', displaySid(sid), s.info.host, `${r.width}x${r.height} at ${r.x},${r.y} -> ${r.imageWidth}x${r.imageHeight}`);
+      const { t, id, ok, ...shot } = r;
+      return json(res, 200, shot);
+    }
+    if (!INPUT_ACTIONS.includes(body.action)) return json(res, 400, { error: `action must be one of ${INPUT_ACTIONS.join(', ')}` });
+    const msg = { t: 'input', action: body.action };
+    for (const k of ['x', 'y', 'x2', 'y2', 'count', 'amount']) if (num(k) !== undefined) msg[k] = num(k);
+    for (const k of ['button', 'text', 'keys']) if (typeof body[k] === 'string') msg[k] = body[k];
+    if (typeof body.horizontal === 'boolean') msg.horizontal = body.horizontal;
+    const shown = { ...msg, t: undefined };
+    if (typeof shown.text === 'string' && shown.text.length > 100) shown.text = shown.text.slice(0, 100) + '…';
+    log('input', displaySid(sid), s.info.host, JSON.stringify(shown));
+    const r = await request(s, msg, 60_000);
+    if (!r.ok) return json(res, 422, { error: r.error || 'input failed' });
+    return json(res, 200, { ok: true });
+  } catch (e) {
+    log(`${action} failed`, displaySid(sid), e.message);
+    return json(res, 502, { error: e.message });
+  } finally {
+    if (sessions.get(sid) === s) s.uiBusy = false;
+  }
 }
 
 const server = http.createServer(async (req, res) => {
