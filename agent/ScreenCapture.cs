@@ -148,8 +148,13 @@ static unsafe class Desktop
     public const string SecureMessage =
         "The PC is showing a secure screen (a UAC prompt, the lock screen or the sign-in screen), which cannot be seen or controlled remotely. Ask the person at the PC to deal with it.";
 
+    public const string LockedMessage =
+        "The PC is locked: the lock screen is showing. Ask the person at the PC to sign in; the session stays on meanwhile.";
+
     public static void EnsureInteractive()
     {
+        // The lock screen runs on the normal desktop, so the desktop check below does not see it.
+        if (IsLocked()) throw new InvalidOperationException(LockedMessage);
         var desk = OpenInputDesktop(0, false, 0x0001); // DESKTOP_READOBJECTS
         if (desk == IntPtr.Zero) throw new InvalidOperationException(SecureMessage);
         try
@@ -165,6 +170,24 @@ static unsafe class Desktop
         finally
         {
             CloseDesktop(desk);
+        }
+    }
+
+    /// <summary>Whether this Windows session is locked (WTSSessionInfoEx, SessionFlags 0 = locked).</summary>
+    public static bool IsLocked()
+    {
+        const int WTSSessionInfoEx = 25;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, 0xFFFFFFFF /* this session */, WTSSessionInfoEx, out var buffer, out var bytes))
+            return false;
+        try
+        {
+            // WTSINFOEXW: Level (uint), then WTSINFOEX_LEVEL1_W: SessionId, SessionState, SessionFlags (int).
+            if (bytes < 16 || Marshal.ReadInt32(buffer, 0) != 1) return false;
+            return Marshal.ReadInt32(buffer, 12) == 0; // WTS_SESSIONSTATE_LOCK
+        }
+        finally
+        {
+            WTSFreeMemory(buffer);
         }
     }
 }

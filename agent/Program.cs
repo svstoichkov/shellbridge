@@ -11,7 +11,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.3.2";
+    public const string Version = "1.4.0";
 
     static int Main(string[] args)
     {
@@ -526,29 +526,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
                 w.WriteString("t", "shot");
                 w.WriteString("id", id);
                 w.WriteBoolean("ok", true);
-                w.WriteBase64String("png", shot.Png);
-                w.WriteNumber("x", shot.X);
-                w.WriteNumber("y", shot.Y);
-                w.WriteNumber("width", shot.Width);
-                w.WriteNumber("height", shot.Height);
-                w.WriteNumber("imageWidth", shot.ImageWidth);
-                w.WriteNumber("imageHeight", shot.ImageHeight);
-                w.WriteStartObject("cursor");
-                w.WriteNumber("x", shot.CursorX);
-                w.WriteNumber("y", shot.CursorY);
-                w.WriteEndObject();
-                w.WriteStartArray("monitors");
-                foreach (var mon in shot.Monitors)
-                {
-                    w.WriteStartObject();
-                    w.WriteNumber("x", mon.X);
-                    w.WriteNumber("y", mon.Y);
-                    w.WriteNumber("width", mon.Width);
-                    w.WriteNumber("height", mon.Height);
-                    w.WriteBoolean("primary", mon.Primary);
-                    w.WriteEndObject();
-                }
-                w.WriteEndArray();
+                WriteShot(w, shot);
             });
         }
         catch (Exception e)
@@ -568,56 +546,75 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
         }
     }
 
+    static void WriteShot(Utf8JsonWriter w, Screenshot shot)
+    {
+        w.WriteBase64String("png", shot.Png);
+        w.WriteNumber("x", shot.X);
+        w.WriteNumber("y", shot.Y);
+        w.WriteNumber("width", shot.Width);
+        w.WriteNumber("height", shot.Height);
+        w.WriteNumber("imageWidth", shot.ImageWidth);
+        w.WriteNumber("imageHeight", shot.ImageHeight);
+        w.WriteStartObject("cursor");
+        w.WriteNumber("x", shot.CursorX);
+        w.WriteNumber("y", shot.CursorY);
+        w.WriteEndObject();
+        w.WriteStartArray("monitors");
+        foreach (var mon in shot.Monitors)
+        {
+            w.WriteStartObject();
+            w.WriteNumber("x", mon.X);
+            w.WriteNumber("y", mon.Y);
+            w.WriteNumber("width", mon.Width);
+            w.WriteNumber("height", mon.Height);
+            w.WriteBoolean("primary", mon.Primary);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+    }
+
+    /// <summary>
+    /// A batch of mouse and keyboard actions, run in order, then optionally a screenshot of
+    /// the result: a whole act-and-look step in one round trip. Stops at the first failing
+    /// action; the screenshot is still taken, so the helper sees what happened.
+    /// </summary>
     async Task Input(string id, JsonElement m)
     {
         await screenLock.WaitAsync();
-        string? error = null;
-        var action = m.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
+        string? error = null, shotError = null;
+        var done = 0;
+        Screenshot? shot = null;
         try
         {
-            int X() => Int(m, "x") ?? throw new ArgumentException("x is required");
-            int Y() => Int(m, "y") ?? throw new ArgumentException("y is required");
-            var button = m.TryGetProperty("button", out var b) ? b.GetString() ?? "left" : "left";
-            switch (action)
+            try
             {
-                case "click":
-                    var count = Int(m, "count") ?? 1;
-                    InputSim.Click(X(), Y(), button, count);
-                    Ui.Activity($"{(count == 2 ? "Double-clicked" : button == "right" ? "Right-clicked" : "Clicked")} at {X()}, {Y()}", "done");
-                    break;
-                case "move":
-                    InputSim.Move(X(), Y());
-                    Ui.Activity($"Moved the mouse to {X()}, {Y()}", "done");
-                    break;
-                case "drag":
-                    var x2 = Int(m, "x2") ?? throw new ArgumentException("x2 is required");
-                    var y2 = Int(m, "y2") ?? throw new ArgumentException("y2 is required");
-                    InputSim.Drag(X(), Y(), x2, y2, button);
-                    Ui.Activity($"Dragged from {X()}, {Y()} to {x2}, {y2}", "done");
-                    break;
-                case "scroll":
-                    var amount = Int(m, "amount") ?? -3;
-                    var horizontal = m.TryGetProperty("horizontal", out var hz) && hz.ValueKind == JsonValueKind.True;
-                    InputSim.Scroll(X(), Y(), amount, horizontal);
-                    Ui.Activity($"Scrolled {(horizontal ? (amount > 0 ? "right" : "left") : (amount > 0 ? "up" : "down"))} at {X()}, {Y()}", "done");
-                    break;
-                case "type":
-                    var text = m.TryGetProperty("text", out var tx) ? tx.GetString() ?? "" : "";
-                    InputSim.Type(text);
-                    Ui.Activity($"Typed \"{(text.Length > 60 ? text[..59] + "…" : text)}\"", "done");
-                    break;
-                case "key":
-                    var keys = m.TryGetProperty("keys", out var k) ? k.GetString() ?? "" : "";
-                    Ui.Activity($"Pressed {InputSim.Keys(keys)}", "done");
-                    break;
-                default:
-                    throw new ArgumentException($"unknown input action '{action}'");
+                if (!m.TryGetProperty("actions", out var actions) || actions.ValueKind != JsonValueKind.Array || actions.GetArrayLength() == 0)
+                    throw new ArgumentException("actions is required");
+                foreach (var action in actions.EnumerateArray())
+                {
+                    RunAction(action);
+                    done++;
+                }
             }
-        }
-        catch (Exception e)
-        {
-            error = e.Message;
-            Ui.Activity($"Tried to {action}", "failed");
+            catch (Exception e)
+            {
+                error = $"action {done + 1}: {e.Message}";
+                Ui.Activity($"An action failed: {e.Message}", "failed");
+            }
+
+            if (m.TryGetProperty("screenshot", out var s) && s.ValueKind == JsonValueKind.Object)
+            {
+                try
+                {
+                    Thread.Sleep(Math.Clamp(Int(s, "settleMs") ?? 300, 0, 5000)); // let the screen repaint
+                    shot = ScreenCapture.Capture(new CaptureRequest(Int(s, "monitor"), Int(s, "x"), Int(s, "y"), Int(s, "width"), Int(s, "height"), Int(s, "maxWidth") ?? 1280));
+                    Ui.Activity("Viewed the screen", $"{shot.ImageWidth}×{shot.ImageHeight}");
+                }
+                catch (Exception e)
+                {
+                    shotError = e.Message;
+                }
+            }
         }
         finally
         {
@@ -628,8 +625,67 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
             w.WriteString("t", "input_done");
             w.WriteString("id", id);
             w.WriteBoolean("ok", error is null);
+            w.WriteNumber("done", done);
             if (error is not null) w.WriteString("error", error);
+            if (shotError is not null) w.WriteString("shotError", shotError);
+            if (shot is not null)
+            {
+                w.WriteStartObject("shot");
+                WriteShot(w, shot);
+                w.WriteEndObject();
+            }
         });
+    }
+
+    static void RunAction(JsonElement m)
+    {
+        var action = m.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
+        int X() => Int(m, "x") ?? throw new ArgumentException("x is required");
+        int Y() => Int(m, "y") ?? throw new ArgumentException("y is required");
+        var button = m.TryGetProperty("button", out var b) ? b.GetString() ?? "left" : "left";
+        switch (action)
+        {
+            case "click":
+                var count = Int(m, "count") ?? 1;
+                InputSim.Click(X(), Y(), button, count);
+                Ui.Activity($"{(count == 2 ? "Double-clicked" : button == "right" ? "Right-clicked" : "Clicked")} at {X()}, {Y()}", "done");
+                break;
+            case "move":
+                InputSim.Move(X(), Y());
+                Ui.Activity($"Moved the mouse to {X()}, {Y()}", "done");
+                break;
+            case "drag":
+                // A path through two or more points: the button stays down from the first to the last.
+                if (!m.TryGetProperty("points", out var pts) || pts.ValueKind != JsonValueKind.Array || pts.GetArrayLength() < 2)
+                    throw new ArgumentException("drag needs points: at least two [x, y] pairs");
+                var path = pts.EnumerateArray().Select(p => p.ValueKind == JsonValueKind.Array && p.GetArrayLength() == 2 && p[0].TryGetInt32(out var px) && p[1].TryGetInt32(out var py)
+                    ? (px, py) : throw new ArgumentException("each point is an [x, y] pair of integers")).ToList();
+                InputSim.DragPath(path, button);
+                Ui.Activity(path.Count == 2
+                    ? $"Dragged from {path[0].px}, {path[0].py} to {path[1].px}, {path[1].py}"
+                    : $"Dragged through {path.Count} points from {path[0].px}, {path[0].py}", "done");
+                break;
+            case "scroll":
+                var amount = Int(m, "amount") ?? -3;
+                var horizontal = m.TryGetProperty("horizontal", out var hz) && hz.ValueKind == JsonValueKind.True;
+                InputSim.Scroll(X(), Y(), amount, horizontal);
+                Ui.Activity($"Scrolled {(horizontal ? (amount > 0 ? "right" : "left") : (amount > 0 ? "up" : "down"))} at {X()}, {Y()}", "done");
+                break;
+            case "type":
+                var text = m.TryGetProperty("text", out var tx) ? tx.GetString() ?? "" : "";
+                InputSim.Type(text);
+                Ui.Activity($"Typed \"{(text.Length > 60 ? text[..59] + "…" : text)}\"", "done");
+                break;
+            case "key":
+                var keys = m.TryGetProperty("keys", out var k) ? k.GetString() ?? "" : "";
+                Ui.Activity($"Pressed {InputSim.Keys(keys)}", "done");
+                break;
+            case "wait":
+                Thread.Sleep(Math.Clamp(Int(m, "ms") ?? 500, 0, 10_000));
+                break;
+            default:
+                throw new ArgumentException($"unknown input action '{action}'");
+        }
     }
 
     static int? Int(JsonElement m, string name) =>

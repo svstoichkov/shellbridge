@@ -281,6 +281,15 @@ static unsafe partial class Win32
     [LibraryImport("user32.dll")]
     public static partial uint MapVirtualKeyW(uint code, uint mapType);
 
+    // ---------------------------------------------------------------- wtsapi32
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool WTSQuerySessionInformationW(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytes);
+
+    [LibraryImport("wtsapi32.dll")]
+    public static partial void WTSFreeMemory(IntPtr memory);
+
     // ---------------------------------------------------------------- gdi32
 
     [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]

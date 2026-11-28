@@ -5,7 +5,7 @@ description: Run PowerShell on, take screenshots of, and click and type on a rem
 
 # shellbridge
 
-shellbridge gives you a PowerShell prompt on another Windows PC, plus its screen, mouse and keyboard, while the person there has a session on. They start it with the Start session button, and their window shows a session code (like `K7P-2XW`). You can do nothing on that PC until they give you that code, and the code stops working when they press End session. You work through the bundled CLI, `scripts/shellbridge.py` (Python 3, standard library only), next to this file. Everything you do (each command, screenshot, click and keystroke) appears in that window's activity list, so the person can watch.
+shellbridge gives you a PowerShell prompt on another Windows PC, plus its screen, mouse and keyboard, while the person there has a session on. They start it with the Start session button, and their window shows a session code (like `K7P-2XW`). You can do nothing on that PC until they give you that code, and the code stops working when they press End session. Use the shellbridge MCP tools (`shellbridge_connect`, `shellbridge_exec`, `shellbridge_act`, `shellbridge_screenshot`, …) when they are available: they return screenshots inline, which saves a step on every look. Otherwise use the bundled CLI, `scripts/shellbridge.py` (Python 3, standard library only), next to this file; it does the same things, and the examples below use it. Everything you do (each command, screenshot, click and keystroke) appears in that window's activity list, so the person can watch.
 
 ## Setup check
 
@@ -48,6 +48,7 @@ Output goes to stdout. A status line goes to stderr, for example `[shell main ·
 - **Processes you start belong to the session.** Anything started from it (including `Start-Process`) is killed on timeout, reset, `end`, or when the window closes. GUI programs you launch appear on the person's screen.
 - **Output** comes back as console-formatted text, 200 columns wide. Use `Format-List`, `Select-Object` or `ConvertTo-Json` to keep it readable, and filter at the source (`-First`, `Where-Object`) instead of dumping everything; output over 1,000,000 characters is cut in the middle. Progress bars are suppressed.
 - **Privileges.** `list` and `connect` show whether the agent is elevated. If not, admin-only work fails with access denied: ask the person to close the window, run shellbridge.exe again as administrator, start a session and give you the new code.
+
 ## Several PowerShell sessions
 
 A PC can have up to 8 PowerShell sessions ("shells") at once, each a separate PowerShell with its own variables, current folder and time limit. Commands in different shells run at the same time. `exec` uses the shell `main` unless `-p NAME` picks another, which is opened on first use (names: letters, digits, `-`, `_`).
@@ -68,25 +69,29 @@ python scripts/shellbridge.py reset -p install       # or restart it with a clea
 
 Prefer PowerShell when a command can do the job: it is exact, fast and verifiable. Use the screen for what only the screen shows or only clicks can do (an error dialog, a settings page, an app with no command line, guiding the person).
 
+Every look costs a model turn and leaves an image in the conversation, so get the most out of each one:
+
+- **Act and look in one step.** `shellbridge_act` runs actions and returns a screenshot of the result. With the CLI, add `--shot` to an action (or a `do` batch) and open the PNG path it prints.
+- **Batch what you can predict.** Put several actions in one call when the screen will not change unexpectedly between them: strokes on a canvas, the fields of one form (click, type, `key tab`, type…), a menu path you can already see, keyboard shortcuts. Add `wait 300` (milliseconds) after steps that open a menu or dialog. Look after the batch, not after every action, and look again before acting on anything that just appeared.
+- **Draw in strokes.** `drag X1 Y1 X2 Y2 X3 Y3 …` holds the button through all the points: an outline, a polygon or a curve in one action.
+- **Look small.** A full screenshot costs about 1,200 tokens. To check a result, zoom on the area that changed (`--region X Y W H`, `region` in MCP); to read small text, zoom rather than raising the width. `--shot` and `shellbridge_act` reuse the last view, so after a zoom they stay zoomed: take a plain screenshot when you need the whole screen again.
+
 ```
-python scripts/shellbridge.py screenshot            # saves a PNG and prints its path; view that file
-python scripts/shellbridge.py click 412 230         # coordinates are pixels in that screenshot
-python scripts/shellbridge.py click 412 230 --double
-python scripts/shellbridge.py click 412 230 --right
-python scripts/shellbridge.py type "hello"          # types into whatever has keyboard focus
-python scripts/shellbridge.py key ctrl+s            # enter, esc, tab, alt+f4, win+r, ctrl+shift+esc, f5…
-python scripts/shellbridge.py scroll 640 400 -5     # wheel notches: negative = down, positive = up
-python scripts/shellbridge.py drag 100 200 400 200
-python scripts/shellbridge.py move 640 400
+python scripts/shellbridge.py screenshot                             # saves a PNG and prints its path; view that file
+python scripts/shellbridge.py click 412 230 --shot                   # act, then look at the same view
+python scripts/shellbridge.py do "click 412 230" "type hello" "key enter" "wait 500" --shot
+python scripts/shellbridge.py drag 100 200 300 200 300 400 100 400 100 200   # one stroke: a square
+python scripts/shellbridge.py screenshot --region 300 150 400 300    # zoom in to check or to read
 ```
 
-- **Look, act, look again.** Take a screenshot and open the saved PNG to see it. Act, then take a new screenshot to confirm what happened before the next step. Never chain several clicks blind: dialogs open, windows move and focus changes.
-- **Coordinates come from the latest screenshot.** `click`, `move`, `drag` and `scroll` take pixels in the most recent screenshot of that session (the CLI scales them to the screen), so read them straight off the image you just viewed. After a `--region` zoom, they refer to the zoomed image. `--screen` takes raw screen pixels instead.
-- **Size and detail.** Screenshots of the primary monitor are scaled to 1280 px wide by default, enough to find things but not always to read small text. For detail, zoom with `screenshot --region X Y W H` (a box in the current screenshot's pixels, captured at up to full resolution). `--monitor N` picks another monitor and `--monitor all` captures the whole desktop; the output lists the monitors when there are several. `--max-width` changes the scaling.
-- **The mouse pointer is drawn in** screenshots, and the CLI prints where it is.
-- **Typing goes to the focused control.** Click into the field first, check with a screenshot if unsure, then `type`. Use `key` for shortcuts and special keys; `type` handles any text, including non-English characters and new lines (sent as Enter).
-- **Secure screens are off-limits.** UAC prompts, the lock screen and the sign-in screen cannot be captured or clicked; the CLI says so. Ask the person at the PC to deal with them (or avoid them: commands from shellbridge already run elevated when the agent is).
-- **Elevated windows** (Task Manager, admin tools, installers) ignore input from a non-elevated agent: the CLI reports that Windows blocked the input. `connect` shows whether the agent is an administrator.
+Actions (`do`, `shellbridge_act`): `click X Y`, `click X Y double`, `click X Y right`, `move X Y`, `drag X1 Y1 X2 Y2 …`, `scroll X Y N` (wheel notches, negative = down), `type TEXT` (any text, new lines are Enter), `key COMBO` (`enter`, `esc`, `tab`, `ctrl+s`, `alt+f4`, `win+r`, `ctrl+shift+esc`, `f5`…), `wait MS`. The CLI also has them as commands (`click 412 230 --double`, `key ctrl+s`, …).
+
+- **Coordinates come from the latest screenshot** of the session (the tools scale them to the screen), so read them straight off the image you just viewed; after a zoom they refer to the zoomed image. `--screen` takes raw screen pixels.
+- **Size.** The primary monitor is scaled to 1280 px wide by default. `--monitor N` (`monitor` in MCP) picks another monitor and `all` the whole desktop; the output lists the monitors when there are several.
+- **The mouse pointer is drawn in** screenshots, and its position is printed.
+- **Typing goes to the focused control.** Click into the field first (in the same batch), then type.
+- **Locked and secure screens.** When the PC is locked, or shows a UAC prompt or the sign-in screen, screenshots and input fail with a message saying so: ask the person to deal with it. PowerShell keeps working meanwhile (and runs elevated when the agent is, so UAC prompts can often be avoided).
+- **Elevated windows** (Task Manager, admin tools, installers) ignore input from a non-elevated agent: the tools report that Windows blocked the input. `connect` shows whether the agent is an administrator.
 - The person may be using the PC at the same time. Ask them to keep their hands off the mouse and keyboard while you work, and say what you are about to do before clicking through something that matters.
 
 ## Care on someone else's PC

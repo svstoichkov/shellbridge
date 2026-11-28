@@ -34,18 +34,24 @@ static unsafe class InputSim
         Send([MoveTo(x, y)]);
     }
 
-    public static void Drag(int x1, int y1, int x2, int y2, string button)
+    /// <summary>Holds the button down from the first point to the last, gliding through each one in between.</summary>
+    public static void DragPath(IReadOnlyList<(int X, int Y)> points, string button)
     {
-        CheckPoint(x1, y1);
-        CheckPoint(x2, y2);
+        foreach (var (x, y) in points) CheckPoint(x, y);
         var (down, up) = Buttons(button);
-        Send([MoveTo(x1, y1), Mouse(down)]);
+        Send([MoveTo(points[0].X, points[0].Y), Mouse(down)]);
         Thread.Sleep(60);
-        const int steps = 15;
-        for (var i = 1; i <= steps; i++)
+        for (var i = 1; i < points.Count; i++)
         {
-            Send([MoveTo(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps)]);
-            Thread.Sleep(12);
+            var (x1, y1) = points[i - 1];
+            var (x2, y2) = points[i];
+            // About one move per 12 px, so apps see a continuous stroke; at least 4 per segment.
+            var steps = Math.Clamp((int)(Math.Sqrt((x2 - x1) * (double)(x2 - x1) + (y2 - y1) * (double)(y2 - y1)) / 12), 4, 60);
+            for (var s = 1; s <= steps; s++)
+            {
+                Send([MoveTo(x1 + (x2 - x1) * s / steps, y1 + (y2 - y1) * s / steps)]);
+                Thread.Sleep(6);
+            }
         }
         Thread.Sleep(60);
         Send([Mouse(up)]);

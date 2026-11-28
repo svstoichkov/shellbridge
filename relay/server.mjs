@@ -29,7 +29,9 @@ const MAX_CODE_FAILURES = 10; // wrong or unknown codes per minute, across the A
 const SID_RE = /^[A-Za-z0-9]{4,32}$/;
 const SHELL_RE = /^[A-Za-z0-9_-]{1,24}$/;
 const MAIN_SHELL = 'main';
-const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key'];
+const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key', 'wait'];
+const MAX_ACTIONS = 50; // per input request
+const MAX_POINTS = 500; // per drag path
 
 /**
  * sid -> { ws, sid, secret, codeHash, info, ip, connectedAt, lastSeen, busyShells (Set of shell names), uiBusy,
@@ -604,20 +606,49 @@ async function handleScreen(req, res, s, code, action) {
       const { t, id, ok, ...shot } = r;
       return json(res, 200, shot);
     }
-    if (!INPUT_ACTIONS.includes(body.action)) return json(res, 400, { error: `action must be one of ${INPUT_ACTIONS.join(', ')}` });
-    const msg = { t: 'input', code, action: body.action };
-    for (const k of ['x', 'y', 'x2', 'y2', 'count', 'amount']) if (num(k) !== undefined) msg[k] = num(k);
-    for (const k of ['button', 'text', 'keys']) if (typeof body[k] === 'string') msg[k] = body[k];
-    if (typeof body.horizontal === 'boolean') msg.horizontal = body.horizontal;
-    const shown = { ...msg, t: undefined, code: undefined };
-    if (typeof shown.text === 'string' && shown.text.length > 100) shown.text = shown.text.slice(0, 100) + '…';
-    log('input', label(s), JSON.stringify(shown));
-    const r = await request(s, msg, 60_000);
-    if (!r.ok) return json(res, 422, { error: r.error || 'input failed' });
-    return json(res, 200, { ok: true });
+    // A batch of actions, run in order, then optionally a screenshot of the result.
+    let actions;
+    try {
+      actions = cleanActions(body.actions);
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+    const msg = { t: 'input', code, actions };
+    if (body.screenshot && typeof body.screenshot === 'object') {
+      const shotNum = (k) => (Number.isFinite(body.screenshot[k]) ? Math.round(body.screenshot[k]) : undefined);
+      msg.screenshot = { monitor: shotNum('monitor'), x: shotNum('x'), y: shotNum('y'), width: shotNum('width'), height: shotNum('height'), maxWidth: shotNum('maxWidth'), settleMs: shotNum('settleMs') };
+    }
+    const shown = actions.map((a) => (typeof a.text === 'string' && a.text.length > 60 ? { ...a, text: a.text.slice(0, 60) + '…' } : a));
+    log('input', label(s), JSON.stringify(shown).slice(0, 600), msg.screenshot ? '+ screenshot' : '');
+    const r = await request(s, msg, 120_000);
+    const { t, id, ...result } = r;
+    if (r.shot) log('screenshot', label(s), `${r.shot.width}x${r.shot.height} at ${r.shot.x},${r.shot.y} -> ${r.shot.imageWidth}x${r.shot.imageHeight}`);
+    // 200 even when an action failed: the reply says how many ran and carries the screenshot of the outcome.
+    return json(res, 200, result);
   } finally {
     if (sessions.get(s.sid) === s) s.uiBusy = false;
   }
+}
+
+/** Validates and copies a batch of input actions (only known fields, numbers rounded). */
+function cleanActions(list) {
+  if (!Array.isArray(list) || list.length === 0) throw new Error('actions must be a non-empty array');
+  if (list.length > MAX_ACTIONS) throw new Error(`at most ${MAX_ACTIONS} actions per request`);
+  return list.map((a, i) => {
+    if (!a || typeof a !== 'object' || !INPUT_ACTIONS.includes(a.action)) throw new Error(`action ${i + 1}: action must be one of ${INPUT_ACTIONS.join(', ')}`);
+    const out = { action: a.action };
+    for (const k of ['x', 'y', 'count', 'amount', 'ms']) if (Number.isFinite(a[k])) out[k] = Math.round(a[k]);
+    for (const k of ['button', 'text', 'keys']) if (typeof a[k] === 'string') out[k] = a[k];
+    if (typeof a.horizontal === 'boolean') out.horizontal = a.horizontal;
+    if (a.action === 'drag') {
+      if (!Array.isArray(a.points) || a.points.length < 2 || a.points.length > MAX_POINTS) throw new Error(`action ${i + 1}: drag needs 2-${MAX_POINTS} points`);
+      out.points = a.points.map((p) => {
+        if (!Array.isArray(p) || p.length !== 2 || !p.every(Number.isFinite)) throw new Error(`action ${i + 1}: each point is [x, y]`);
+        return [Math.round(p[0]), Math.round(p[1])];
+      });
+    }
+    return out;
+  });
 }
 
 const server = http.createServer(async (req, res) => {
