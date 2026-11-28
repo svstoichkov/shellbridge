@@ -27,10 +27,12 @@ const PING_MS = 25_000;
 const MAX_CODE_FAILURES = 10; // wrong or unknown codes per minute, across the API
 const SID_RE = /^[A-Za-z0-9]{4,32}$/;
 const CODE_RE = /^[A-Z0-9]{4,12}$/;
+const SHELL_RE = /^[A-Za-z0-9_-]{1,24}$/;
+const MAIN_SHELL = 'main';
 const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key'];
 
 /**
- * sid -> { ws, sid, secret, codeHash, legacyCode, info, ip, connectedAt, lastSeen, busy, uiBusy,
+ * sid -> { ws, sid, secret, codeHash, legacyCode, info, ip, connectedAt, lastSeen, busyShells (Set of shell names), uiBusy,
  *          pending: Map<id, {resolve, reject, timer}> }
  * sid is the agent's random routing id, never shown to anyone. codeHash is sha256("<sid>:<code>");
  * agents before 1.2 send none, and their sid is the code shown in their window (legacyCode).
@@ -99,11 +101,12 @@ function failPending(session, message) {
     p.reject(new Error(message));
   }
   session.pending.clear();
-  session.busy = false;
+  session.busyShells.clear();
   session.uiBusy = false;
 }
 
 class Denied extends Error {}
+class Failed extends Error {}
 
 /** Sends a request to the agent and resolves with its reply (matched by id); rejects with Denied if the agent refuses the code. */
 function request(session, msg, timeoutMs) {
@@ -114,7 +117,11 @@ function request(session, msg, timeoutMs) {
       reject(new Error('the agent did not answer in time'));
     }, timeoutMs);
     session.pending.set(id, {
-      resolve: (reply) => (reply.t === 'denied' ? reject(new Denied(reply.error || 'the agent refused the session code')) : resolve(reply)),
+      resolve: (reply) => {
+        if (reply.t === 'denied') reject(new Denied(reply.error || 'the agent refused the session code'));
+        else if (reply.t === 'failed') reject(new Failed(reply.error || 'the agent could not do that'));
+        else resolve(reply);
+      },
       reject,
       timer,
     });
@@ -134,7 +141,8 @@ function publicInfo(s) {
     ip: s.ip,
     connectedAt: s.connectedAt,
     lastSeen: s.lastSeen,
-    busy: s.busy,
+    busy: s.busyShells.size > 0,
+    busyShells: [...s.busyShells],
   };
 }
 
@@ -210,7 +218,7 @@ wss.on('connection', (ws, req) => {
         },
         connectedAt: existing ? existing.connectedAt : now,
         lastSeen: now,
-        busy: false,
+        busyShells: new Set(),
         uiBusy: false,
         pending: new Map(),
       };
@@ -223,7 +231,7 @@ wss.on('connection', (ws, req) => {
     const s = sid && sessions.get(sid);
     if (!s || s.ws !== ws) return;
     s.lastSeen = new Date().toISOString();
-    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done', 'verified', 'denied'];
+    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done', 'verified', 'denied', 'failed', 'shell_list', 'shell_closed'];
     if (replies.includes(msg.t) && s.pending.has(msg.id)) {
       const p = s.pending.get(msg.id);
       s.pending.delete(msg.id);
@@ -308,7 +316,7 @@ async function handleApi(req, res, url) {
     return json(res, 200, [...sessions.values()].map(publicInfo));
   }
 
-  const m = /^\/api\/session\/(connect|exec|reset|end|screenshot|input)$/.exec(url.pathname);
+  const m = /^\/api\/session\/(connect|exec|reset|end|screenshot|input|shells|close-shell)$/.exec(url.pathname);
   if (!m || req.method !== 'POST') return json(res, 404, { error: 'not found' });
   const action = m[1];
 
@@ -322,6 +330,13 @@ async function handleApi(req, res, url) {
     return json(res, 403, { error: 'no PC has that session code: check it with the person at the PC (it changes every time they start a session)' });
   }
   const hasCodeCheck = s.info.caps.includes('code');
+  const hasShells = s.info.caps.includes('shells');
+  const shell = url.searchParams.get('shell') || MAIN_SHELL;
+  if (!SHELL_RE.test(shell)) return json(res, 400, { error: 'a shell name is 1-24 letters, digits, dashes or underscores' });
+  const shellKey = shell.toLowerCase();
+  if (!hasShells && (shellKey !== MAIN_SHELL || action === 'close-shell')) {
+    return json(res, 400, { error: `this agent (version ${s.info.agent || 'unknown'}) has a single PowerShell session; more need shellbridge 1.3 or later` });
+  }
 
   try {
     switch (action) {
@@ -331,17 +346,28 @@ async function handleApi(req, res, url) {
         return json(res, 200, publicInfo(s));
       }
       case 'exec':
-        return await handleExec(req, res, url, s, code);
+        return await handleExec(req, res, url, s, code, shell, shellKey);
       case 'reset': {
-        if (s.busy) return json(res, 409, { error: 'a command is running; it is stopped by its timeout' });
-        s.busy = true;
+        if (s.busyShells.has(shellKey)) return json(res, 409, { error: `a command is running in shell '${shell}'; it is stopped by its timeout, or close the shell` });
+        s.busyShells.add(shellKey);
         try {
-          const r = await request(s, { t: 'reset', code }, 60_000);
-          log('reset', label(s));
+          const r = await request(s, { t: 'reset', code, shell }, 60_000);
+          log('reset', label(s), `shell=${shell}`);
           return json(res, 200, { note: r.note || 'PowerShell restarted' });
         } finally {
-          if (sessions.get(s.sid) === s) s.busy = false;
+          if (sessions.get(s.sid) === s) s.busyShells.delete(shellKey);
         }
+      }
+      case 'shells': {
+        if (!hasShells) return json(res, 200, { shells: [{ name: MAIN_SHELL, busy: s.busyShells.has(MAIN_SHELL) }] });
+        const r = await request(s, { t: 'shells', code }, 15_000);
+        return json(res, 200, { shells: Array.isArray(r.shells) ? r.shells : [] });
+      }
+      case 'close-shell': {
+        const r = await request(s, { t: 'close_shell', code, shell }, 15_000);
+        log('close shell', label(s), `shell=${shell}`, `closed=${Boolean(r.closed)}`);
+        if (!r.closed) return json(res, 404, { error: `there is no PowerShell session named '${shell}'` });
+        return json(res, 200, { note: `PowerShell session '${shell}' closed, with everything it started` });
       }
       case 'end': {
         try {
@@ -361,12 +387,13 @@ async function handleApi(req, res, url) {
       log('agent refused the code', action, label(s));
       return json(res, 403, { error: e.message });
     }
+    if (e instanceof Failed) return json(res, 422, { error: e.message });
     log(`${action} failed`, label(s), e.message);
     return json(res, 502, { error: e.message });
   }
 }
 
-async function handleExec(req, res, url, s, code) {
+async function handleExec(req, res, url, s, code, shell, shellKey) {
   let cmd;
   try {
     cmd = await readBody(req, MAX_COMMAND_BYTES);
@@ -376,15 +403,17 @@ async function handleExec(req, res, url, s, code) {
   if (!cmd.trim()) return json(res, 400, { error: 'empty command' });
   const t = Number(url.searchParams.get('timeout') || DEFAULT_TIMEOUT);
   const timeout = Number.isFinite(t) ? Math.min(Math.max(Math.round(t), 1), MAX_TIMEOUT) : DEFAULT_TIMEOUT;
-  if (s.busy) return json(res, 409, { error: 'a command is already running in this session' });
-  s.busy = true;
+  if (s.busyShells.has(shellKey)) return json(res, 409, { error: `a command is already running in shell '${shell}'; use another shell (--shell) or wait` });
+  s.busyShells.add(shellKey);
   const started = Date.now();
-  log('exec', label(s), `timeout=${timeout}s`, JSON.stringify(cmd.length > 300 ? cmd.slice(0, 300) + '…' : cmd));
+  log('exec', label(s), `shell=${shell}`, `timeout=${timeout}s`, JSON.stringify(cmd.length > 300 ? cmd.slice(0, 300) + '…' : cmd));
   try {
-    // The agent enforces the timeout itself; the margin covers restarting PowerShell.
-    const r = await request(s, { t: 'exec', code, cmd, timeout }, (timeout + 30) * 1000);
+    // The agent enforces the timeout itself; the margin covers restarting PowerShell (or opening a new shell).
+    const r = await request(s, { t: 'exec', code, cmd, timeout, ...(shellKey === MAIN_SHELL ? {} : { shell }) }, (timeout + 45) * 1000);
     log('result', label(s), `errors=${Boolean(r.hadErrors)}`, `exit=${r.exitCode ?? '-'}`, `timedOut=${Boolean(r.timedOut)}`, `${Date.now() - started}ms`);
     return json(res, 200, {
+      shell: r.shell || shell,
+      cwd: r.cwd ?? null,
       output: String(r.output ?? ''),
       hadErrors: Boolean(r.hadErrors),
       exitCode: r.exitCode ?? null,
@@ -394,7 +423,7 @@ async function handleExec(req, res, url, s, code) {
       note: r.note || null,
     });
   } finally {
-    if (sessions.get(s.sid) === s) s.busy = false;
+    if (sessions.get(s.sid) === s) s.busyShells.delete(shellKey);
   }
 }
 

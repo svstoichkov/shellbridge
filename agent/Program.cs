@@ -11,7 +11,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.2.0";
+    public const string Version = "1.3.0";
 
     static int Main(string[] args)
     {
@@ -69,7 +69,7 @@ static class Session
     static SystemInfo info = null!;
     static CancellationTokenSource? cts;
     static Agent? agent;
-    static PowerShellHost? ps;
+    static Shells? ps;
 
     public static void Configure(Uri relayUri, string agentKey, SystemInfo systemInfo)
     {
@@ -93,14 +93,16 @@ static class Session
 
     static async Task RunAsync(CancellationToken token)
     {
-        var host = new PowerShellHost();
+        // The main shell starts up front, so a PC where PowerShell cannot run says so at once.
+        var shells = new Shells();
+        Shells.Shell main;
         try
         {
-            await host.StartAsync();
+            main = await shells.GetOrCreateAsync(Shells.Main);
         }
         catch (Exception e)
         {
-            host.Dispose();
+            shells.Dispose();
             if (token.IsCancellationRequested) return;
             End("PowerShell could not start, so the session did not begin: " + e.Message, "PowerShell could not start", UiState.Error, "Could not start");
             return;
@@ -111,11 +113,11 @@ static class Session
         {
             if (token.IsCancellationRequested)
             {
-                host.Dispose(); // ended while starting
+                shells.Dispose(); // ended while starting
                 return;
             }
-            ps = host;
-            agent = a = new Agent(relay, key, host, info with { PowerShell = host.Version });
+            ps = shells;
+            agent = a = new Agent(relay, key, shells, info with { PowerShell = main.Host.Version });
         }
         await a.RunAsync(token);
     }
@@ -124,7 +126,7 @@ static class Session
     {
         CancellationTokenSource? c;
         Agent? a;
-        PowerShellHost? p;
+        Shells? p;
         lock (Gate)
         {
             if (cts is null) return;
@@ -133,7 +135,7 @@ static class Session
         }
         a?.Close();
         c.Cancel();
-        p?.Dispose(); // kills PowerShell and everything it started
+        p?.Dispose(); // kills every PowerShell session and everything they started
         Ui.Activity(activity, "");
         Ui.Idle(state, status, message);
     }
@@ -172,7 +174,7 @@ sealed record SystemInfo(string Host, string User, string Os, bool Elevated, str
 /// One session's connection to the relay: keeps the WebSocket open (reconnecting as needed)
 /// and serves requests, each of which must carry this session's code.
 /// </summary>
-sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo info)
+sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info)
 {
     const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -281,7 +283,7 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         w.WriteString("ps", info.PowerShell);
         w.WriteString("agent", Program.Version);
         w.WriteStartArray("caps");
-        foreach (var cap in new[] { "exec", "screen", "input", "code" }) w.WriteStringValue(cap);
+        foreach (var cap in new[] { "exec", "screen", "input", "code", "shells" }) w.WriteStringValue(cap);
         w.WriteEndArray();
     });
 
@@ -361,10 +363,42 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
                 case "exec":
                     var cmd = m.GetProperty("cmd").GetString() ?? "";
                     var timeout = Int(m, "timeout") ?? 120;
-                    _ = Task.Run(() => Exec(id, cmd, timeout));
+                    var execShell = ShellName(m);
+                    _ = Task.Run(() => Exec(id, execShell, cmd, timeout));
                     break;
                 case "reset":
-                    _ = Task.Run(() => Reset(id));
+                    var resetShell = ShellName(m);
+                    _ = Task.Run(() => Reset(id, resetShell));
+                    break;
+                case "shells":
+                    await TrySend(w =>
+                    {
+                        w.WriteString("t", "shell_list");
+                        w.WriteString("id", id);
+                        w.WriteStartArray("shells");
+                        foreach (var s in shells.List())
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("name", s.Name);
+                            w.WriteBoolean("busy", s.Busy);
+                            w.WriteString("cwd", s.Host.Cwd);
+                            w.WriteString("startedAt", s.StartedAt.ToString("O"));
+                            if (s.LastCommandAt is { } last) w.WriteString("lastCommandAt", last.ToString("O"));
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
+                    });
+                    break;
+                case "close_shell":
+                    var closeShell = ShellName(m);
+                    var closed = shells.Close(closeShell);
+                    if (closed) Ui.Activity($"Closed PowerShell session [{closeShell}]", "done");
+                    await TrySend(w =>
+                    {
+                        w.WriteString("t", "shell_closed");
+                        w.WriteString("id", id);
+                        w.WriteBoolean("closed", closed);
+                    });
                     break;
                 case "screenshot":
                     var req = new CaptureRequest(Int(m, "monitor"), Int(m, "x"), Int(m, "y"), Int(m, "width"), Int(m, "height"), Int(m, "maxWidth") ?? 1280);
@@ -389,10 +423,49 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         return welcomed;
     }
 
-    async Task Exec(string id, string cmd, int timeout)
+    static string ShellName(JsonElement m) =>
+        m.TryGetProperty("shell", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() is { Length: > 0 } name ? name : Shells.Main;
+
+    static string Prefix(string shell) => shell.Equals(Shells.Main, StringComparison.OrdinalIgnoreCase) ? "" : $"[{shell}] ";
+
+    Task Failed(string id, string error) => TrySend(w =>
     {
-        var row = Ui.Activity("> " + cmd, "running…");
-        var r = await ps.ExecAsync(cmd, timeout);
+        w.WriteString("t", "failed");
+        w.WriteString("id", id);
+        w.WriteString("error", error);
+    });
+
+    async Task Exec(string id, string shellName, string cmd, int timeout)
+    {
+        if (!Shells.ValidName(shellName))
+        {
+            await Failed(id, $"'{shellName}' is not a valid shell name (1–24 letters, digits, dashes or underscores)");
+            return;
+        }
+        Shells.Shell shell;
+        try
+        {
+            var isNew = shells.Find(shellName) is null;
+            shell = await shells.GetOrCreateAsync(shellName);
+            if (isNew) Ui.Activity($"Opened PowerShell session [{shell.Name}]", "done");
+        }
+        catch (Exception e)
+        {
+            if (!ended) await Failed(id, $"could not open PowerShell session '{shellName}': {e.Message}");
+            return;
+        }
+
+        var row = Ui.Activity(Prefix(shell.Name) + "> " + cmd, "running…");
+        shell.Begin();
+        ExecResult r;
+        try
+        {
+            r = await shell.Host.ExecAsync(cmd, timeout);
+        }
+        finally
+        {
+            shell.Done();
+        }
         if (ended) return;
         var secs = $"{r.DurationMs / 1000.0:0.0} s";
         Ui.Result(row, r.TimedOut ? $"time limit, {secs}" : r.Note is not null ? $"restarted, {secs}" : r.HadErrors ? $"errors, {secs}" : $"done, {secs}");
@@ -400,6 +473,8 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         {
             w.WriteString("t", "result");
             w.WriteString("id", id);
+            w.WriteString("shell", shell.Name);
+            if (r.Cwd is not null) w.WriteString("cwd", r.Cwd);
             w.WriteString("output", r.Output);
             w.WriteBoolean("hadErrors", r.HadErrors);
             if (r.ExitCode is int x) w.WriteNumber("exitCode", x);
@@ -411,15 +486,20 @@ sealed class Agent(Uri relay, string agentKey, PowerShellHost ps, SystemInfo inf
         });
     }
 
-    async Task Reset(string id)
+    async Task Reset(string id, string shellName)
     {
-        await ps.ResetAsync();
-        Ui.Activity("Restarted PowerShell", "done");
+        if (shells.Find(shellName) is not { } shell)
+        {
+            await Failed(id, $"there is no PowerShell session named '{shellName}'");
+            return;
+        }
+        await shell.Host.ResetAsync();
+        Ui.Activity($"{Prefix(shell.Name)}Restarted PowerShell", "done");
         await TrySend(w =>
         {
             w.WriteString("t", "reset_done");
             w.WriteString("id", id);
-            w.WriteString("note", $"PowerShell restarted (version {ps.Version}).");
+            w.WriteString("note", $"PowerShell session '{shell.Name}' restarted (version {shell.Host.Version}).");
         });
     }
 

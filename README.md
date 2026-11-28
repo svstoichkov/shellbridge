@@ -36,7 +36,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.2.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.3.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -110,8 +110,10 @@ python skills/shellbridge/scripts/shellbridge.py end
 | `list` | PCs with a session on: PC name, user, admin or not, Windows and PowerShell versions (never their codes) |
 | `wait [-t SECONDS]` | Waits until a PC starts a session |
 | `connect CODE` | Checks the session code with the PC and remembers it for the following commands |
-| `exec [-t SECONDS] [COMMAND]` | Runs COMMAND, or a script from stdin. Default time limit 120 s, at most 3600 |
-| `reset` | Starts a fresh PowerShell session |
+| `exec [-p SHELL] [-t SECONDS] [COMMAND]` | Runs COMMAND, or a script from stdin, in PowerShell session SHELL (default `main`, opened on first use). Default time limit 120 s, at most 3600 |
+| `shells` | The PC's PowerShell sessions: busy or idle, current folder, last command |
+| `reset [-p SHELL]` | Restarts a PowerShell session with a clean state |
+| `close-shell SHELL` | Closes a PowerShell session and kills everything it started |
 | `end` | Ends the session on the PC: PowerShell stops, the code stops working, the window stays open |
 | `screenshot [-o FILE] [--monitor N\|all] [--region X Y W H] [--max-width PX]` | Saves a PNG of the primary monitor (scaled to 1280 px wide by default), another monitor, the whole desktop or a zoomed region, and prints its path and geometry |
 | `click X Y [--double] [--right\|--middle]` | Clicks at a point |
@@ -120,11 +122,11 @@ python skills/shellbridge/scripts/shellbridge.py end
 | `type TEXT` | Types text into the focused control (or text from stdin); new lines are sent as Enter |
 | `key COMBO` | Presses a key or combination: `enter`, `esc`, `ctrl+s`, `alt+f4`, `win+r`, `ctrl+shift+esc`, `f5`… |
 
-Session commands use the code from the last `connect`; `-c CODE` (or env `SHELLBRIDGE_CODE`) overrides it. Command output goes to stdout and a status line such as `[errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
+Session commands use the code from the last `connect`; `-c CODE` (or env `SHELLBRIDGE_CODE`) overrides it. Command output goes to stdout and a status line such as `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
 
 Point coordinates (and `--region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The CLI keeps each screenshot's geometry in the temp folder and converts to screen pixels; `--screen` takes screen pixels directly. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
 
-How the remote session behaves: it is Windows PowerShell 5.1; prompts (`Read-Host`, confirmations) fail instead of waiting; programs reading stdin get end-of-file; a command past its time limit, or one that calls `exit`, is killed with everything it started and a fresh session begins.
+How the remote session behaves: up to 8 named PowerShell sessions per PC, each with its own variables and current folder, running commands side by side (one at a time within a session); it is Windows PowerShell 5.1; prompts (`Read-Host`, confirmations) fail instead of waiting; programs reading stdin get end-of-file; a command past its time limit, or one that calls `exit`, is killed with everything it started and a fresh session begins.
 
 ## Use it from an AI agent
 
@@ -138,13 +140,15 @@ All endpoints need `Authorization: Bearer <operator token>`. Everything under `/
 |---------|----------|
 | `GET /api/sessions` | PCs with a session on, without codes: `[{host, user, os, elevated, ps, agent, caps, ip, connectedAt, lastSeen, busy}]` |
 | `POST /api/session/connect` | Has the agent confirm the code; the session's info as above |
-| `POST /api/session/exec?timeout=120`, body: script as `text/plain` | `{output, hadErrors, exitCode, durationMs, timedOut, truncated, note}`; 409 while another command runs |
-| `POST /api/session/reset` | `{note}` |
+| `POST /api/session/exec?timeout=120&shell=main`, body: script as `text/plain` | `{shell, cwd, output, hadErrors, exitCode, durationMs, timedOut, truncated, note}`; 409 while another command runs in that shell; 422 when the shell cannot be opened |
+| `POST /api/session/shells` | `{shells: [{name, busy, cwd, startedAt, lastCommandAt}]}` |
+| `POST /api/session/reset?shell=main` | `{note}` |
+| `POST /api/session/close-shell?shell=NAME` | `{note}`; 404 if there is no such shell |
 | `POST /api/session/end` | `{note}`; the agent ends the session and its window returns to Start session |
 | `POST /api/session/screenshot`, JSON body `{monitor?, x?, y?, width?, height?, maxWidth?}` (screen pixels; `monitor` -1 = whole desktop) | `{png (base64), x, y, width, height, imageWidth, imageHeight, cursor: {x, y}, monitors: [{x, y, width, height, primary}]}` |
 | `POST /api/session/input`, JSON body `{action: click\|move\|drag\|scroll\|type\|key, x?, y?, x2?, y2?, button?, count?, amount?, horizontal?, text?, keys?}` (screen pixels) | `{ok: true}`; 422 with `{error}` when Windows refuses it |
 
-Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command. `caps` lists what the agent can do (`exec`, `screen`, `input`, and `code` when it checks codes itself). Agents before 1.1 can only run commands; agents before 1.2 have no Start session button, and their code is the session id they show.
+Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC-DEF`; dashes and case are ignored. Screenshots and input run one at a time per session but alongside a running command. `caps` lists what the agent can do (`exec`, `screen`, `input`, `code` when it checks codes itself, `shells` for more than one PowerShell session). Agents before 1.3 have only the `main` shell. Agents before 1.1 can only run commands; agents before 1.2 have no Start session button, and their code is the session id they show.
 
 ## Limits
 

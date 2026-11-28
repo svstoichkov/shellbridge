@@ -7,9 +7,15 @@ window. Nothing works without that code.
   shellbridge.py list                         PCs with a session on (no codes)
   shellbridge.py wait [-t SECONDS]            wait until a PC starts a session
   shellbridge.py connect CODE                 check the code with the PC and use it from now on
-  shellbridge.py exec [-t SEC] [CMD]          run CMD (or the script on stdin when CMD is omitted)
-  shellbridge.py reset                        restart that PC's PowerShell (clears variables)
+  shellbridge.py exec [-p SHELL] [-t SEC] [CMD]   run CMD (or the script on stdin when CMD is omitted)
+  shellbridge.py shells                       the PC's PowerShell sessions: busy or idle, current folder
+  shellbridge.py reset [-p SHELL]             restart a PowerShell session (clears its variables)
+  shellbridge.py close-shell SHELL            close a PowerShell session and everything it started
   shellbridge.py end                          end the session on the PC (its window stays open)
+
+PowerShell sessions ("shells") are named and opened on first use: exec runs in `main` unless
+-p NAME (or env SHELLBRIDGE_SHELL) picks another. Each has its own variables and folder, and
+commands in different shells run at the same time; at most 8 per PC.
 
   shellbridge.py screenshot [-o FILE] [--monitor N|all] [--region X Y W H] [--max-width PX]
   shellbridge.py click X Y [--right|--middle] [--double]
@@ -37,6 +43,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -166,15 +173,23 @@ def cmd_connect(relay, a):
     return 0
 
 
+def shell_name(given):
+    return given or os.environ.get('SHELLBRIDGE_SHELL') or 'main'
+
+
 def cmd_exec(relay, a):
     script = ' '.join(a.command) if a.command else sys.stdin.read()
     if not script.strip():
         sys.exit('empty command')
-    r = relay.session('exec', current_code(a.code), script, timeout=a.timeout + 60, query=f'?timeout={a.timeout}')
+    shell = shell_name(a.shell)
+    query = '?' + urllib.parse.urlencode({'timeout': a.timeout, 'shell': shell})
+    r = relay.session('exec', current_code(a.code), script, timeout=a.timeout + 75, query=query)
     if r.get('output'):
         print(r['output'])
     sys.stdout.flush()
-    bits = []
+    bits = [f"shell {r.get('shell') or shell}"]
+    if r.get('cwd'):
+        bits.append(r['cwd'])
     if r.get('timedOut'):
         bits.append('TIMED OUT')
     elif r.get('hadErrors'):
@@ -192,7 +207,26 @@ def cmd_exec(relay, a):
 
 
 def cmd_reset(relay, a):
-    print(relay.session('reset', current_code(a.code), timeout=90).get('note', ''))
+    query = '?' + urllib.parse.urlencode({'shell': shell_name(a.shell)})
+    print(relay.session('reset', current_code(a.code), timeout=90, query=query).get('note', ''))
+    return 0
+
+
+def cmd_shells(relay, a):
+    shells = relay.session('shells', current_code(a.code)).get('shells', [])
+    if not shells:
+        print('no PowerShell sessions open (the next exec opens main)')
+    for s in shells:
+        state = 'busy' if s.get('busy') else 'idle'
+        last = f", last command {s['lastCommandAt']}" if s.get('lastCommandAt') else ''
+        cwd = f"  {s['cwd']}" if s.get('cwd') else ''
+        print(f"{s['name']:<12} {state}{cwd}{last}")
+    return 0
+
+
+def cmd_close_shell(relay, a):
+    query = '?' + urllib.parse.urlencode({'shell': a.name})
+    print(relay.session('close-shell', current_code(a.code), timeout=30, query=query).get('note', ''))
     return 0
 
 
@@ -311,9 +345,14 @@ def main():
     cn = add('connect', cmd_connect, session=False)
     cn.add_argument('code_arg', metavar='CODE')
     e = add('exec', cmd_exec)
+    e.add_argument('-p', '--shell', help="PowerShell session to run in (default: main; opened on first use)")
     e.add_argument('-t', '--timeout', type=int, default=120)
     e.add_argument('command', nargs=argparse.REMAINDER)
-    add('reset', cmd_reset)
+    add('shells', cmd_shells)
+    r = add('reset', cmd_reset)
+    r.add_argument('-p', '--shell', help='PowerShell session to restart (default: main)')
+    cs = add('close-shell', cmd_close_shell)
+    cs.add_argument('name', metavar='SHELL')
     add('end', cmd_end)
 
     sc = add('screenshot', cmd_screenshot, screen=True)

@@ -7,7 +7,7 @@ using System.Text.Json;
 namespace Shellbridge;
 
 sealed record ExecResult(
-    string Output, bool HadErrors, int? ExitCode, long DurationMs, bool TimedOut, bool Truncated, string? Note);
+    string Output, bool HadErrors, int? ExitCode, long DurationMs, bool TimedOut, bool Truncated, string? Note, string? Cwd = null);
 
 /// <summary>
 /// One long-lived Windows PowerShell 5.1 process, so variables, functions and the
@@ -27,7 +27,7 @@ sealed class PowerShellHost : IDisposable
 
     // Runs inside powershell.exe. It must not contain double quotes: it is passed as a
     // command-line argument. Each request is one JSON line {id, c: base64 UTF-8 script};
-    // each reply one JSON line {id, e: had errors, x: $LASTEXITCODE, o: base64 output}.
+    // each reply one JSON line {id, e: had errors, x: $LASTEXITCODE, d: current folder, o: base64 output}.
     // The script is dot-sourced, so what it defines stays for the next command.
     const string Bootstrap = """
         $ErrorActionPreference = 'Continue'
@@ -40,7 +40,7 @@ sealed class PowerShellHost : IDisposable
         $__rh_reader = New-Object System.IO.StreamReader $__rh_pipe, $__rh_enc
         $__rh_writer = New-Object System.IO.StreamWriter $__rh_pipe, $__rh_enc
         $__rh_writer.AutoFlush = $true
-        $__rh_writer.WriteLine((@{ hello = $PSVersionTable.PSVersion.ToString() } | ConvertTo-Json -Compress))
+        $__rh_writer.WriteLine((@{ hello = $PSVersionTable.PSVersion.ToString(); d = [string]$PWD.Path } | ConvertTo-Json -Compress))
         while ($null -ne ($__rh_line = $__rh_reader.ReadLine())) {
             $__rh_req = ConvertFrom-Json $__rh_line
             $__rh_items = New-Object System.Collections.Generic.List[object]
@@ -67,7 +67,7 @@ sealed class PowerShellHost : IDisposable
                 $__rh_items.Add($_)
             } }
             $__rh_text = [string]($__rh_items | Out-String -Width 200)
-            $__rh_writer.WriteLine((@{ id = $__rh_req.id; e = $__rh_err; x = $global:LASTEXITCODE; o = [Convert]::ToBase64String($__rh_enc.GetBytes($__rh_text)) } | ConvertTo-Json -Compress))
+            $__rh_writer.WriteLine((@{ id = $__rh_req.id; e = $__rh_err; x = $global:LASTEXITCODE; d = [string]$PWD.Path; o = [Convert]::ToBase64String($__rh_enc.GetBytes($__rh_text)) } | ConvertTo-Json -Compress))
         }
         """;
 
@@ -82,6 +82,9 @@ sealed class PowerShellHost : IDisposable
     volatile bool disposed;
 
     public string Version { get; private set; } = "";
+
+    /// <summary>The current folder after the last command (or at start).</summary>
+    public string Cwd { get; private set; } = "";
 
     public async Task StartAsync()
     {
@@ -125,7 +128,10 @@ sealed class PowerShellHost : IDisposable
         var hello = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30))
             ?? throw new InvalidOperationException("PowerShell closed the pipe while starting. " + TakeStray());
         using (var doc = JsonDocument.Parse(hello))
+        {
             Version = doc.RootElement.GetProperty("hello").GetString() ?? "";
+            Cwd = doc.RootElement.TryGetProperty("d", out var d) ? d.GetString() ?? "" : "";
+        }
         TakeStray();
     }
 
@@ -160,8 +166,9 @@ sealed class PowerShellHost : IDisposable
                 var output = Utf8.GetString(Convert.FromBase64String(root.GetProperty("o").GetString() ?? ""));
                 var hadErrors = root.GetProperty("e").ValueKind == JsonValueKind.True;
                 int? exitCode = root.TryGetProperty("x", out var x) && x.ValueKind == JsonValueKind.Number && x.TryGetInt32(out var xi) ? xi : null;
+                if (root.TryGetProperty("d", out var d) && d.ValueKind == JsonValueKind.String) Cwd = d.GetString() ?? Cwd;
                 var (text, truncated) = Truncate(Join(output.TrimEnd(), TakeStray()));
-                return new ExecResult(text, hadErrors, exitCode, sw.ElapsedMilliseconds, false, truncated, note);
+                return new ExecResult(text, hadErrors, exitCode, sw.ElapsedMilliseconds, false, truncated, note, Cwd);
             }
             Observe(read);
 
@@ -171,7 +178,7 @@ sealed class PowerShellHost : IDisposable
                 Stop();
                 await StartAsync();
                 return new ExecResult(partial, true, null, sw.ElapsedMilliseconds, true, false,
-                    $"Timed out after {timeoutSeconds} s. PowerShell and everything it started were stopped, and a new session was started: variables and the current folder were reset.");
+                    $"Timed out after {timeoutSeconds} s. PowerShell and everything it started were stopped, and a new session was started: variables and the current folder were reset.", Cwd);
             }
 
             // PowerShell exited: the command called exit, or it crashed.
@@ -182,10 +189,13 @@ sealed class PowerShellHost : IDisposable
             Stop();
             await StartAsync();
             return new ExecResult(tail, exitedWith is not 0, exitedWith, sw.ElapsedMilliseconds, false, false,
-                $"PowerShell exited (code {exitedWith?.ToString() ?? "unknown"}), so a new session was started: variables and the current folder were reset.");
+                $"PowerShell exited (code {exitedWith?.ToString() ?? "unknown"}), so a new session was started: variables and the current folder were reset.", Cwd);
         }
         catch (Exception e)
         {
+            if (disposed)
+                return new ExecResult("", true, null, sw.ElapsedMilliseconds, false, false,
+                    "This PowerShell session was closed while the command was running.", Cwd);
             try
             {
                 Stop();

@@ -36,7 +36,7 @@ $disk = Get-PSDrive C
 EOF
 ```
 
-Output goes to stdout. A status line goes to stderr, for example `[errors · exit 1 · 0.4 s]`, plus a note when PowerShell was restarted. The exit status is 1 when the command wrote errors, timed out or ended with a non-zero exit code.
+Output goes to stdout. A status line goes to stderr, for example `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]` (the shell and its current folder after the command), plus a note when PowerShell was restarted. The exit status is 1 when the command wrote errors, timed out or ended with a non-zero exit code.
 
 ## How the remote PowerShell behaves
 
@@ -44,10 +44,26 @@ Output goes to stdout. A status line goes to stderr, for example `[errors · exi
 - **One persistent session.** Variables, functions, loaded modules and the current folder carry over between `exec` calls. It starts in the user's profile folder.
 - **Non-interactive.** Anything that prompts fails at once instead of waiting: `Read-Host`, `Get-Credential`, confirmation prompts, `pause`. Pass `-Confirm:$false` (and `-Force` where appropriate) yourself. Native programs get end-of-file on stdin, so use their silent or unattended switches (`/quiet`, `/S`, `-y`, `/accepteula`).
 - **Timeouts.** Each command has a time limit, 120 s by default (`-t` up to 3600). A command past it is killed together with everything it started, and a fresh session begins: variables and the current folder are reset. Give installers, scans, `sfc`, `DISM` and downloads a generous `-t`. The same reset happens if your script calls `exit`; `reset` forces one.
-- **One command at a time** per PC. A second `exec` while one runs gets "already running". Screenshots and input still work while a command runs, so you can watch and click through an installer you started.
+- **One command at a time per shell.** A second `exec` in a shell that is still running one gets "already running"; run it in another shell instead (see below). Screenshots and input work alongside commands, so you can watch and click through an installer you started.
 - **Processes you start belong to the session.** Anything started from it (including `Start-Process`) is killed on timeout, reset, `end`, or when the window closes. GUI programs you launch appear on the person's screen.
 - **Output** comes back as console-formatted text, 200 columns wide. Use `Format-List`, `Select-Object` or `ConvertTo-Json` to keep it readable, and filter at the source (`-First`, `Where-Object`) instead of dumping everything; output over 1,000,000 characters is cut in the middle. Progress bars are suppressed.
 - **Privileges.** `list` and `connect` show whether the agent is elevated. If not, admin-only work fails with access denied: ask the person to close the window, run shellbridge.exe again as administrator, start a session and give you the new code.
+## Several PowerShell sessions
+
+A PC can have up to 8 PowerShell sessions ("shells") at once, each a separate PowerShell with its own variables, current folder and time limit. Commands in different shells run at the same time. `exec` uses the shell `main` unless `-p NAME` picks another, which is opened on first use (names: letters, digits, `-`, `_`).
+
+```
+python scripts/shellbridge.py exec -p install -t 1800 'Start-Process -Wait .\setup.exe -ArgumentList "/S"'
+python scripts/shellbridge.py exec 'Get-Service wuauserv'      # main stays free meanwhile
+python scripts/shellbridge.py shells                 # each shell: busy or idle, current folder, last command
+python scripts/shellbridge.py close-shell install    # kills that PowerShell and everything it started
+python scripts/shellbridge.py reset -p install       # or restart it with a clean state
+```
+
+- Use a separate shell for anything long (installers, `sfc /scannow`, `DISM`, big downloads, waiting loops) so you can keep investigating, or watching the screen, in `main`. Start the long `exec` as a background job in your own shell and check back on it.
+- Variables and the current folder are per shell: set up what a shell needs in that shell.
+- Close shells you no longer need. `end` closes them all.
+
 ## Seeing and controlling the screen
 
 Prefer PowerShell when a command can do the job: it is exact, fast and verifiable. Use the screen for what only the screen shows or only clicks can do (an error dialog, a settings page, an app with no command line, guiding the person).
