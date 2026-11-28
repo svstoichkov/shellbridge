@@ -43,7 +43,7 @@ services:
     environment:
       AGENT_KEY: <random string, also built into the exe>
       OPERATOR_TOKEN_FILE: /data/operator_token
-      EXE_PATH: /data/shellbridge.exe        # served at /shellbridge.exe
+      EXE_PATH: /data/shellbridge.exe        # served at /shellbridge.exe and listed on the download page
     volumes:
       - ./shellbridge-data:/data:ro           # operator_token (mode 0600, owner 1000) and shellbridge.exe
     expose:
@@ -54,16 +54,16 @@ services:
 |----------|---------|
 | `AGENT_KEY` / `AGENT_KEY_FILE` | Key agents must send in `X-Shellbridge-Key` (required) |
 | `OPERATOR_TOKEN` / `OPERATOR_TOKEN_FILE` | Bearer token for `/api` (required) |
-| `EXE_PATH` | Agent exe to serve for download, at `/<file name>` (optional) |
+| `EXE_PATH` | Agent exe to offer for download: served at `/<file name>` and listed, with the version read from the exe, on the download page at `/` and in `/downloads.json` (optional) |
 | `PORT` | Listen port, default `8080` |
 
 Generate both secrets with something like `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
-The public site should carry only the agent socket and the download. Example with Caddy:
+The public site should carry only the agent socket and the download page with its files. Example with Caddy:
 
 ```
 relay.example.com {
-	@agent path /agent /shellbridge.exe
+	@agent path / /downloads.json /agent /shellbridge.exe
 	handle @agent {
 		reverse_proxy shellbridge:8080
 	}

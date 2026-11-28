@@ -4,7 +4,8 @@
 // session code shown in that PC's window (header X-Shellbridge-Code); the agent checks
 // the code again on every request. The relay never stores or lists codes: agents send
 // a salted hash of theirs.
-// Expose only /agent and the download publicly; keep /api private (see README).
+// It also serves the download page (/, /downloads.json) and the downloads themselves.
+// Expose only those and /agent publicly; keep /api private (see README).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,8 +18,6 @@ const PORT = Number(process.env.PORT || 8080);
 const AGENT_KEY = secret('AGENT_KEY');
 const OPERATOR_TOKEN = secret('OPERATOR_TOKEN');
 const EXE_PATH = process.env.EXE_PATH || '';
-// The agent download is served under its own file name, e.g. /shellbridge.exe.
-const DOWNLOAD_PATH = EXE_PATH ? '/' + path.basename(EXE_PATH) : null;
 
 const MAX_SESSIONS = 20;
 const DEFAULT_TIMEOUT = 120; // seconds a command may run
@@ -294,20 +293,176 @@ function authorized(req) {
   return Boolean(m) && sameSecret(m[1].trim(), OPERATOR_TOKEN);
 }
 
-function serveExe(req, res) {
-  fs.stat(EXE_PATH, (err, st) => {
+function serveDownload(req, res, d) {
+  fs.stat(d.path, (err, st) => {
     if (err || !st.isFile()) return json(res, 404, { error: 'not found' });
+    const type = d.path.toLowerCase().endsWith('.apk') ? 'application/vnd.android.package-archive' : 'application/vnd.microsoft.portable-executable';
     res.writeHead(200, {
-      'Content-Type': 'application/vnd.microsoft.portable-executable',
+      'Content-Type': type,
       'Content-Length': st.size,
-      'Content-Disposition': `attachment; filename="${path.basename(EXE_PATH)}"`,
+      'Content-Disposition': `attachment; filename="${path.basename(d.path)}"`,
       'Cache-Control': 'no-cache',
       'Last-Modified': st.mtime.toUTCString(),
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(EXE_PATH).pipe(res);
+    fs.createReadStream(d.path).pipe(res);
   });
 }
+
+// ---------------------------------------------------------------- download page
+
+// What the download page at / lists; each file is also served at /<file name>.
+// Another platform (an Android APK, say) is one more entry here.
+const DOWNLOADS = [
+  { platform: 'Windows', detail: 'Windows 10 and 11, 64-bit', path: EXE_PATH },
+].filter((d) => d.path);
+const DOWNLOAD_BY_URL = new Map(DOWNLOADS.map((d) => ['/' + path.basename(d.path), d]));
+const fileInfoCache = new Map();
+
+/** A Windows exe's version from its version resource: ProductVersion without the "+commit" suffix. */
+function peVersion(buf) {
+  const read = (key) => {
+    const k = Buffer.from(key + '\0', 'utf16le');
+    const i = buf.indexOf(k);
+    if (i < 0) return null;
+    let j = i + k.length;
+    while (j + 1 < buf.length && buf.readUInt16LE(j) === 0) j += 2; // padding before the value
+    let out = '';
+    for (; j + 1 < buf.length && out.length < 64; j += 2) {
+      const c = buf.readUInt16LE(j);
+      if (!c) break;
+      out += String.fromCharCode(c);
+    }
+    return out || null;
+  };
+  const product = read('ProductVersion');
+  if (product) return product.split('+')[0];
+  const file = read('FileVersion');
+  return file ? file.replace(/(\.0)+$/, '') : null;
+}
+
+/** Name, size, version and SHA-256 of a download, recomputed only when the file changes. */
+function downloadInfo(d) {
+  let st;
+  try {
+    st = fs.statSync(d.path);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const cached = fileInfoCache.get(d.path);
+  if (cached && cached.mtimeMs === st.mtimeMs) return cached.info;
+  const buf = fs.readFileSync(d.path);
+  const version = d.path.toLowerCase().endsWith('.exe') ? peVersion(buf) : null;
+  const info = {
+    platform: d.platform,
+    detail: d.detail,
+    file: path.basename(d.path),
+    url: '/' + path.basename(d.path),
+    version,
+    current: version === VERSION,
+    size: st.size,
+    modified: st.mtime.toISOString(),
+    sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+  };
+  if (version && version !== VERSION) log(`warning: ${info.file} is version ${version}, the relay ${VERSION}; it will be refused until it is rebuilt`);
+  fileInfoCache.set(d.path, { mtimeMs: st.mtimeMs, info });
+  return info;
+}
+
+function downloads() {
+  return DOWNLOADS.map(downloadInfo).filter(Boolean);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function formatSize(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+// The app icon: a blue rounded square with a white >_ prompt.
+const LOGO_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">' +
+  '<stop offset="0" stop-color="#3B82F6"/><stop offset="1" stop-color="#1D4ED8"/></linearGradient></defs>' +
+  '<rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="url(#g)"/>' +
+  '<path d="M17.3 19.2 30.7 32 17.3 44.8M35.8 44.2h11.6" fill="none" stroke="#fff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function renderPage() {
+  const items = downloads();
+  const cards = items.length
+    ? items
+        .map((d) => {
+          const stale = d.version && !d.current
+            ? `<p class="stale">This file is version ${escapeHtml(d.version)}, but the server needs ${escapeHtml(VERSION)}. Ask your helper to update it.</p>`
+            : '';
+          return `<section class="card">
+      <div class="info">
+        <h2>${escapeHtml(d.platform)}</h2>
+        <p class="meta"><span>Version <strong>${escapeHtml(d.version || 'unknown')}</strong></span> · <span>${escapeHtml(formatSize(d.size))}</span> · <span>${escapeHtml(d.detail)}</span></p>
+        ${stale}
+      </div>
+      <a class="button" href="${escapeHtml(d.url)}" download>Download</a>
+    </section>`;
+        })
+        .join('\n    ')
+    : '<section class="card"><p class="meta">Nothing to download yet.</p></section>';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shellbridge download</title>
+<link rel="icon" href="data:image/svg+xml,${encodeURIComponent(LOGO_SVG)}">
+<style>
+  :root { color-scheme: light dark; --bg: #f4f5f7; --card: #ffffff; --text: #1a1a1a; --muted: #5f6368; --line: #e2e4e8; --accent: #2563eb; --accent-hover: #1d4ed8; --warn: #9d5d00; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #111317; --card: #1b1e24; --text: #ececec; --muted: #9aa0a6; --line: #2c3038; --accent: #3b82f6; --accent-hover: #60a5fa; --warn: #f0b45a; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif; }
+  main { max-width: 560px; margin: 0 auto; padding: 64px 16px 48px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 28px; }
+  header svg { width: 52px; height: 52px; flex: none; }
+  h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--muted); }
+  .card { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 12px; }
+  .info { flex: 1 1 260px; min-width: 0; }
+  h2 { margin: 0; font-size: 18px; font-weight: 600; }
+  .meta { margin: 2px 0 0; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .meta strong { color: var(--text); font-weight: 600; }
+  .meta span { white-space: nowrap; }
+  .stale { margin: 8px 0 0; color: var(--warn); font-size: 14px; }
+  .button { background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; padding: 10px 20px; border-radius: 8px; white-space: nowrap; }
+  .button:hover { background: var(--accent-hover); }
+  .button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  .hint { margin: 16px 2px 0; color: var(--muted); font-size: 14px; }
+  footer { margin-top: 48px; color: var(--muted); font-size: 13px; }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    ${LOGO_SVG}
+    <div><h1>shellbridge</h1><p>Remote support</p></div>
+  </header>
+  ${cards}
+  <p class="hint">Run it, press <strong>Start session</strong> and give the session code to your helper.</p>
+  <footer>shellbridge ${escapeHtml(VERSION)} · <a href="https://github.com/svstoichkov/shellbridge">source code</a></footer>
+</main>
+</body>
+</html>
+`;
+}
+
+const PAGE_HEADERS = {
+  'Content-Type': 'text/html; charset=utf-8',
+  'Cache-Control': 'no-cache',
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
+
 
 async function handleApi(req, res, url) {
   if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
@@ -468,8 +623,14 @@ async function handleScreen(req, res, s, code, action) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://relay');
   try {
+    const read = req.method === 'GET' || req.method === 'HEAD';
     if (url.pathname === '/healthz') return json(res, 200, { ok: true, version: VERSION, sessions: sessions.size });
-    if (DOWNLOAD_PATH && url.pathname === DOWNLOAD_PATH && (req.method === 'GET' || req.method === 'HEAD')) return serveExe(req, res);
+    if (url.pathname === '/' && read) {
+      res.writeHead(200, PAGE_HEADERS);
+      return res.end(req.method === 'HEAD' ? undefined : renderPage());
+    }
+    if (url.pathname === '/downloads.json' && read) return json(res, 200, { version: VERSION, downloads: downloads() });
+    if (DOWNLOAD_BY_URL.has(url.pathname) && read) return serveDownload(req, res, DOWNLOAD_BY_URL.get(url.pathname));
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     return json(res, 404, { error: 'not found' });
   } catch (e) {
@@ -489,7 +650,10 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
-server.listen(PORT, () => log(`shellbridge relay ${VERSION} listening on :${PORT}${DOWNLOAD_PATH ? `, serving ${DOWNLOAD_PATH}` : ''}`));
+server.listen(PORT, () => {
+  log(`shellbridge relay ${VERSION} listening on :${PORT}, downloads: ${[...DOWNLOAD_BY_URL.keys()].join(', ') || 'none'}`);
+  downloads(); // logs a warning now if a download does not match this version
+});
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {

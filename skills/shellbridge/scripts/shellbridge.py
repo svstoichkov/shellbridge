@@ -49,7 +49,7 @@ from datetime import datetime
 from pathlib import Path
 
 # The relay accepts only an operator CLI of exactly its own version.
-VERSION = '1.3.1'
+VERSION = '1.3.2'
 CONFIG_FILE = Path.home() / '.shellbridge.json'
 STATE_DIR = Path(tempfile.gettempdir()) / 'shellbridge'
 CURRENT = STATE_DIR / 'current.json'

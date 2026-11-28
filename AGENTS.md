@@ -7,7 +7,7 @@ Remote PowerShell, screenshots and mouse/keyboard input on another Windows PC, w
 | Path | Contents |
 |------|----------|
 | `agent/` | `shellbridge.exe`: C# .NET 10 Windows app (`WinExe`) published with native AOT (win-x64). `Program.cs` (entry, `Session` start/end, the `Agent` relay connection and request handling), `MainWindow.cs` (the Win32 window and the thread-safe `Ui` front), `Shells.cs` (a session's named PowerShell sessions), `PowerShellHost.cs` (one PowerShell process and its pipe protocol), `ScreenCapture.cs` (GDI capture, PNG encoder, secure-desktop check), `InputSim.cs` (SendInput mouse and keyboard), `Win32.cs` (user32/gdi32/comctl32 interop), `Native.cs` (job object, keep-awake), `app.manifest` (`highestAvailable`, PerMonitorV2 DPI, Common Controls 6), `shellbridge.ico`, `build.ps1` |
-| `relay/` | `server.mjs`: Node 22 relay, only dependency `ws`; `Dockerfile` |
+| `relay/` | `server.mjs`: Node 22 relay, only dependency `ws`: the agent socket, the operator API and the download page (`/`, `/downloads.json`, the files; `DOWNLOADS` lists them, versions read from each exe's version resource); `Dockerfile` |
 | `skills/shellbridge/` | Agent Skill: `SKILL.md` and the operator CLI `scripts/shellbridge.py` (Python 3, standard library only) |
 
 ## Rules
