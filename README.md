@@ -14,7 +14,7 @@ The person at the PC runs `shellbridge.exe` and presses **Start session**. Their
                                                    └──────────── you, in a browser: admin panel
 ```
 
-- **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started. Built with an update key, it updates itself when the relay offers a newer version signed with that key.
+- **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started. Built with an update key, it updates itself when the relay offers a newer version signed with that key. Its **Start with Windows** box makes the PC always reachable, if the person at it agrees.
 - **Relay** (`relay/`): a small Node service. Agents connect to `/agent`; you send commands to `/api`, protected by an operator token. It also serves the agent exe for download and, if you give it an admin password, an [admin panel](#admin-panel) at `/admin`: the connected PCs, what your AI agent does on each as it happens, and a live view of a PC's screen.
 - **MCP server and AI skill** (`mcp/`, `skills/shellbridge/`): `mcp/shellbridge_mcp.py` is the operator client, an MCP server through which an AI agent (Claude Code or another MCP client) lists PCs, runs commands, sees the screen and sends input; `SKILL.md` teaches the agent how to work on someone else's PC safely. There is no command-line client.
 
@@ -27,7 +27,8 @@ shellbridge hands out a remote shell on someone's PC, so it is designed so that 
 - **The relay is trusted.** It sees each code in the operator's requests, and every command, output and screenshot passes through it unencrypted (inside TLS to each side). The hash it keeps does not protect the code against the relay itself: a code is 6 characters from 32 (30 bits), which a computer runs through in minutes. Whoever controls the relay's host can therefore act on every PC that has a session on. Run it on a machine only you control.
 - **The agent key is not a secret.** It is built into every copy of the exe, so anyone can open `/agent`; it only keeps random scanners away. The relay limits what one address can do there (3 sessions, 6 connections, 30 connection attempts a minute, small messages until an agent has identified itself) and caps the PC details an agent reports.
 - **Updates are signed.** An agent built with an update key replaces itself with a newer version only if the file carries a valid signature by the matching private key, which stays on the machine you build on, and only if the version inside the signed file is newer than its own. Whoever controls the relay can serve a file, but cannot make the PCs run code you did not sign, or roll them back to an older version. An agent built without an update key never updates itself.
-- **Nothing persists on their PC.** No service, no startup entry, no files besides the exe (an update replaces it in place). Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
+- **Nothing persists on their PC, unless they ask for it.** No service, no startup entry, no files besides the exe (an update replaces it in place). The exception is [Start with Windows](#start-with-windows), which the person turns on themselves, as administrator, after a warning.
+- **Always reachable is the person's choice, and a standing password.** With Start with Windows on, the PC keeps a session on with a code that stays the same, so whoever has that code (and the operator token) can reach it at any time without asking. The window still lists everything done, and unticking the box ends it and invalidates the code. Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
 - **No planted DLLs.** The exe usually runs elevated from the Downloads folder, so it loads Windows DLLs from System32 only, never from its own folder: a DLL dropped next to it cannot run with its rights. PowerShell talks to the agent over a private pipe that only the PowerShell process the agent started may use.
 - **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result, and says when the helper is watching the screen live. The relay logs every connection and session, each command's size and hash (not its text, which may hold secrets) and each input action (not the text typed).
 - **The admin panel is for you alone.** It needs its own password (not the operator token, which every AI session using the MCP server can read), shows commands, output and screenshots that may hold secrets, and keeps them only in the relay's memory. Its live view needs the session code like everything else that touches a PC: nobody sees a screen whose code was never handed out. Keep `/admin` off the internet, like `/api`.
@@ -43,7 +44,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.8.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.9.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -114,6 +115,17 @@ $pub = ./agent/sign.ps1 -KeyFile ~/shellbridge-update.key -PublicKey   # creates
 ```
 
 Copy `shellbridge.exe.sig` next to the exe at the relay's `EXE_PATH`. From then on an agent checks `/downloads.json` when it starts, and again whenever the relay refuses its version: if the relay offers a newer exe as the version it accepts, the agent downloads it, checks the signature and the version inside the file, puts it in place of its own exe (it must be able to write to its folder, such as Downloads) and starts it. The window says it is updating and opens again by itself in a moment; if the person had pressed Start session, or a session was on, the new version starts a new session with a new code. If anything is wrong (no signature, a signature by another key, an older version, a folder it cannot write to), it says so and asks for the current exe as before. A lost key means a new key, and an exe built with it that every PC has to download by hand once.
+
+## Start with Windows
+
+The **Start with Windows** box at the bottom of the agent's window makes a PC always reachable. Ticking it needs an elevated agent (the box is greyed out otherwise) and a confirmation from the person at the PC. Then shellbridge:
+
+- copies itself to `C:\Program Files\shellbridge\shellbridge.exe`, where only administrators can change it;
+- registers a scheduled task, `shellbridge`, that starts that copy elevated, with no UAC prompt, whenever this user signs in (minimised; no time limit, on battery too);
+- generates a session code that stays the same, stored in `HKLM\SOFTWARE\shellbridge`;
+- hands over to the installed copy, which starts a session with that code at once and keeps it on: no end after an hour without activity.
+
+Give that code to your helper (or note it for your AI agent) once; it works until the box is unticked. Running the exe again while the always-on copy runs brings its window to the front. Updates install into Program Files. Unticking removes the task, the code and the installed copy (a copy still running is deleted at the next restart) and ends the session. The installed copy runs elevated, so it lives in Program Files: an elevated task pointing at Downloads would let any program swap the exe and get administrator rights. Only an administrator can turn it on; the task is for the account that ticked the box.
 
 ## Operate a PC
 

@@ -15,7 +15,10 @@ static class Ui
 
     public static void Starting() => MainWindow.Post(MainWindow.SetStarting);
 
-    public static void Session(string code) => MainWindow.Post(() => MainWindow.SetSession(code));
+    public static void Session(string code, bool fixedCode) => MainWindow.Post(() => MainWindow.SetSession(code, fixedCode));
+
+    /// <summary>Start with Windows is on or off now: the box shows it and can be clicked again.</summary>
+    public static void AlwaysOn(bool on) => MainWindow.Post(() => MainWindow.SetAlwaysOn(on));
 
     public static void Idle(UiState state, string status, string message) => MainWindow.Post(() => MainWindow.SetIdle(state, status, message));
 
@@ -61,7 +64,7 @@ static unsafe class MainWindow
 {
     const string ClassName = "ShellbridgeWindow";
     const uint WmAppDrain = 0x8001;
-    const int IdList = 101, IdButton = 102;
+    const int IdList = 101, IdButton = 102, IdAlwaysOn = 103;
 
     // Window messages and styles
     const uint WM_DESTROY = 0x0002, WM_SIZE = 0x0005, WM_PAINT = 0x000F, WM_CLOSE = 0x0010, WM_ERASEBKGND = 0x0014,
@@ -83,14 +86,21 @@ static unsafe class MainWindow
     public const string IdleText =
         "Press Start session when your helper asks for it. You will get a session code to give them; they cannot connect without it, and nothing happens until you start.";
     const string ConnectingText = "Connecting to the server… Your session code will appear here.";
+    const string AlwaysOnText =
+        "This PC is always reachable: shellbridge starts with Windows and keeps this session on, with this code, so your helper can connect at any time. With it they can see this screen, use the mouse and keyboard, and run commands. Everything they do is listed below. Untick Start with Windows to turn this off.";
+    const string ConfirmAlwaysOn =
+        "Make this PC always reachable?\n\nshellbridge will start with Windows, as administrator, and keep a session on with a code that stays the same. Your helper can then connect with that code at any time and see this screen, use the mouse and keyboard and run commands, without asking you first.\n\nUntick Start with Windows to turn it off; the code then stops working.";
     const string ActiveText =
         "Give your helper this session code. With it they can see this screen, use the mouse and keyboard, and run commands while the session is on. Everything they do is listed below. Press End session to stop; it also ends by itself after an hour without activity.";
 
     /// <summary>Set by Program: what the Start session and End session button does. Run off the UI thread.</summary>
     public static Action? StartRequested, EndRequested;
 
+    /// <summary>Set by Program: turns Start with Windows on (true) or off. Run off the UI thread.</summary>
+    public static Action<bool>? AlwaysOnRequested;
+
     static readonly ConcurrentQueue<Action> Queue = new();
-    static IntPtr hwnd, list, button, instance;
+    static IntPtr hwnd, list, button, alwaysOn, instance;
     static IntPtr fontTitle, fontCode, fontBody, fontBodyBold, fontSmall, fontLabel;
     static uint dpi = 96;
     static SystemInfo info = null!;
@@ -99,7 +109,7 @@ static unsafe class MainWindow
     static int rows;
     static bool active;
 
-    public static void Create(SystemInfo systemInfo)
+    public static void Create(SystemInfo systemInfo, bool minimized = false)
     {
         info = systemInfo;
         instance = GetModuleHandleW(IntPtr.Zero);
@@ -142,11 +152,22 @@ static unsafe class MainWindow
 
         button = CreateWindowExW(0, "BUTTON", "Start session", WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x1 /* BS_DEFPUSHBUTTON */,
             0, 0, 10, 10, hwnd, IdButton, instance, IntPtr.Zero);
+        // A plain BS_CHECKBOX: its tick changes only once Start with Windows really changed.
+        alwaysOn = CreateWindowExW(0, "BUTTON", info.Elevated ? "Start with Windows" : "Start with Windows (needs administrator)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x2 /* BS_CHECKBOX */, 0, 0, 10, 10, hwnd, IdAlwaysOn, instance, IntPtr.Zero);
+        SetAlwaysOn(Shellbridge.AlwaysOn.Code is not null);
         ApplyFonts();
         PlaceWindow();
-        ShowWindow(hwnd, 1);
-        SetForegroundWindow(hwnd);
-        SetFocus(button);
+        if (minimized)
+        {
+            ShowWindow(hwnd, 7); // SW_SHOWMINNOACTIVE: started with Windows, on the taskbar
+        }
+        else
+        {
+            ShowWindow(hwnd, 1);
+            SetForegroundWindow(hwnd);
+            SetFocus(button);
+        }
     }
 
     public static int Run()
@@ -199,11 +220,11 @@ static unsafe class MainWindow
         Invalidate();
     }
 
-    public static void SetSession(string sessionCode)
+    public static void SetSession(string sessionCode, bool fixedCode)
     {
         if (!active) return;
         code = sessionCode;
-        explanation = ActiveText;
+        explanation = fixedCode ? AlwaysOnText : ActiveText;
         Layout();
         SetStatus(UiState.Ok, "Waiting for your helper");
     }
@@ -224,6 +245,23 @@ static unsafe class MainWindow
     public static void DisableStart() => EnableWindow(button, false);
 
     public static void EnableStart() => EnableWindow(button, true);
+
+    public static void SetAlwaysOn(bool on)
+    {
+        SendMessageW(alwaysOn, 0x00F1 /* BM_SETCHECK */, on ? 1 : 0, IntPtr.Zero);
+        EnableWindow(alwaysOn, info.Elevated);
+    }
+
+    /// <summary>The box was clicked: ticking asks the person first, since it makes the PC reachable without them.</summary>
+    static void OnAlwaysOnClicked()
+    {
+        var on = Shellbridge.AlwaysOn.Code is null;
+        if (on && MessageBoxW(hwnd, ConfirmAlwaysOn, "Start with Windows", 0x4 | 0x30 | 0x100 /* MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 */) != 6 /* IDYES */)
+            return;
+        EnableWindow(alwaysOn, false);
+        var act = AlwaysOnRequested;
+        if (act is not null) Task.Run(() => act(on));
+    }
 
     public static void AddRow(string time, string text, string result)
     {
@@ -284,7 +322,14 @@ static unsafe class MainWindow
                         var act = active ? EndRequested : StartRequested;
                         if (act is not null) Task.Run(act);
                     }
+                    else if (((long)wParam & 0xFFFF) == IdAlwaysOn)
+                    {
+                        OnAlwaysOnClicked();
+                    }
                     return IntPtr.Zero;
+                case 0x0138: // WM_CTLCOLORSTATIC: the check box on the white footer
+                    SetBkMode(wParam, 1);
+                    return GetStockObject(0); // WHITE_BRUSH
                 case WM_CLOSE:
                     DestroyWindow(h);
                     return IntPtr.Zero;
@@ -332,6 +377,7 @@ static unsafe class MainWindow
         var bw = S(128);
         var bh = S(34);
         SetWindowPos(button, IntPtr.Zero, rc.Right - S(24) - bw, rc.Bottom - S(16) - bh, bw, bh, 0x0004);
+        SetWindowPos(alwaysOn, IntPtr.Zero, S(24), rc.Bottom - S(16) - bh, Math.Max(S(60), rc.Right - S(24) - bw - S(130) - S(24)), bh, 0x0004);
         var time = S(76);
         var result = S(150);
         var activity = Math.Max(S(120), lr.Width - 2 - time - result - GetSystemMetrics(2) /* SM_CXVSCROLL */ - S(4));
@@ -391,8 +437,9 @@ static unsafe class MainWindow
         var lr = ListRect(rc);
         Fill(mem, lr, Divider); // frame; the list covers the inside
 
+        // The version sits between the Start with Windows box and the button.
         Text(mem, $"shellbridge {Program.Version}", fontSmall, TextTertiary,
-            new RECT(S(24), rc.Bottom - S(50), rc.Right / 2, rc.Bottom - S(16)), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            new RECT(rc.Right - S(24) - S(128) - S(130), rc.Bottom - S(50), rc.Right - S(24) - S(128) - S(14), rc.Bottom - S(16)), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
         BitBlt(hdc, 0, 0, rc.Width, rc.Height, mem, 0, 0, 0x00CC0020);
         SelectObject(mem, oldBmp);
@@ -450,6 +497,7 @@ static unsafe class MainWindow
     {
         SendMessageW(list, WM_SETFONT, fontBody, 1);
         SendMessageW(button, WM_SETFONT, fontBody, 1);
+        SendMessageW(alwaysOn, WM_SETFONT, fontBody, 1);
     }
 
     static void PlaceWindow()

@@ -232,6 +232,9 @@ static unsafe partial class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool EnableWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool enable);
 
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial int MessageBoxW(IntPtr hwnd, string text, string caption, uint type);
+
     [LibraryImport("user32.dll")]
     public static partial IntPtr SetFocus(IntPtr hwnd);
 

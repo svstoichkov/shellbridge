@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.8.0";
+    public const string Version = "1.9.0";
 
     static int Main(string[] args)
     {
@@ -27,6 +27,8 @@ static class Program
         var relay = BuildSetting("Shellbridge.Relay");
         var key = BuildSetting("Shellbridge.AgentKey");
         var startNow = false;
+        var autostart = false;
+        var show = false;
         var idleMinutes = 60;
         string? updatedFrom = null;
         for (var i = 0; i < args.Length; i++)
@@ -34,12 +36,46 @@ static class Program
             if (args[i] == "--relay" && i + 1 < args.Length) relay = args[++i];
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
             else if (args[i] == "--start") startNow = true;
+            else if (args[i] == "--autostart") autostart = true; // started with Windows (the scheduled task)
+            else if (args[i] == "--show") show = true; // with --autostart: open the window instead of minimised
             else if (args[i] == "--idle-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var m)) idleMinutes = Math.Clamp(m, 1, 1440);
             else if (args[i] == "--updated" && i + 1 < args.Length) updatedFrom = args[++i]; // set by the version this one replaced
         }
 
         var info = SystemInfo.Read();
-        MainWindow.Create(info);
+
+        // Start with Windows: one always-on agent per Windows session, the copy installed in Program Files,
+        // which starts its session with the PC's fixed code at once.
+        AlwaysOn.Load();
+        if (AlwaysOn.Active)
+        {
+            if (!AlwaysOn.TakeInstance(waitForPrevious: updatedFrom is not null))
+            {
+                AlwaysOn.ShowRunning();
+                return 0;
+            }
+            if (!AlwaysOn.RunningInstalled && File.Exists(AlwaysOn.InstalledExe))
+            {
+                AlwaysOn.ReleaseInstance();
+                try
+                {
+                    AlwaysOn.StartInstalled();
+                    return 0;
+                }
+                catch (Exception)
+                {
+                    AlwaysOn.TakeInstance(false); // carry on as this copy
+                }
+            }
+            startNow = true;
+        }
+        else if (autostart)
+        {
+            return 0; // the task outlived Start with Windows
+        }
+
+        MainWindow.Create(info, minimized: autostart && !show);
+        MainWindow.AlwaysOnRequested = SetAlwaysOn;
         if (!Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) || relayUri.Scheme is not ("wss" or "ws") || string.IsNullOrWhiteSpace(key))
         {
             Ui.Fail("Not configured", "No relay is configured. Build with agent/build.ps1 -Relay wss://… -AgentKey …, or run with --relay wss://… --key ….");
@@ -66,6 +102,50 @@ static class Program
         // Closing the window ends access: exiting closes the job that holds PowerShell.
         Environment.Exit(code);
         return code;
+    }
+
+    /// <summary>The Start with Windows box was ticked (after the person confirmed) or unticked. Off the UI thread.</summary>
+    static void SetAlwaysOn(bool on)
+    {
+        try
+        {
+            if (on)
+            {
+                AlwaysOn.TurnOn();
+                Ui.Activity("Start with Windows is on: this PC is now always reachable with a fixed code", "done");
+                if (AlwaysOn.RunningInstalled)
+                {
+                    AlwaysOn.TakeInstance(false);
+                    Session.End("Starting the always-on session…", "Restarting the session with the fixed code", UiState.Busy, "Starting…");
+                    Session.Start();
+                }
+                else
+                {
+                    // The installed copy takes over: it is the one Windows starts, and the one that updates.
+                    Session.End("Starting the always-on copy of shellbridge…", "Handing over to the installed copy", UiState.Busy, "Starting…");
+                    AlwaysOn.StartInstalled();
+                    Environment.Exit(0);
+                }
+            }
+            else
+            {
+                var wasOn = Session.IsActive;
+                AlwaysOn.TurnOff();
+                Ui.Activity("Start with Windows is off: the fixed code no longer works", "done");
+                if (wasOn)
+                    Session.End(
+                        "Start with Windows is off, so this PC is no longer always reachable and its fixed code stopped working. Press Start session to begin a session with a new code.",
+                        "The always-on session ended");
+            }
+        }
+        catch (Exception e)
+        {
+            Ui.Activity("Could not change Start with Windows: " + e.Message, "failed");
+        }
+        finally
+        {
+            Ui.AlwaysOn(AlwaysOn.Code is not null);
+        }
     }
 
     static string BuildSetting(string name) =>
@@ -144,7 +224,7 @@ static class Session
                 return;
             }
             ps = shells;
-            agent = a = new Agent(relay, key, shells, info with { PowerShell = main.Host.Version }, idleLimit);
+            agent = a = new Agent(relay, key, shells, info with { PowerShell = main.Host.Version }, idleLimit, AlwaysOn.Active ? AlwaysOn.Code : null);
         }
         await a.RunAsync(token);
     }
@@ -160,11 +240,18 @@ static class Session
             (c, a, p) = (cts, agent, ps);
             (cts, agent, ps) = (null, null, null);
         }
-        a?.Close();
-        c.Cancel();
-        p?.Dispose(); // kills every PowerShell session and everything they started
-        Ui.Activity(activity, "");
-        Ui.Idle(state, status, message);
+        try
+        {
+            a?.Close();
+            c.Cancel();
+        }
+        finally
+        {
+            // Whatever happened above, the session is over: PowerShell goes and the window says so.
+            p?.Dispose(); // kills every PowerShell session and everything they started
+            Ui.Activity(activity, "");
+            Ui.Idle(state, status, message);
+        }
     }
 }
 
@@ -204,9 +291,9 @@ sealed record SystemInfo(string Host, string User, string Os, bool Elevated, str
 /// One session's connection to the relay: keeps the WebSocket open (reconnecting as needed)
 /// and serves requests, each of which must carry this session's code.
 /// </summary>
-sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, TimeSpan idleLimit)
+sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, TimeSpan idleLimit, string? fixedCode)
 {
-    const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    public const string CodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
     static readonly JsonWriterOptions WriterOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -220,12 +307,15 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     StreamSettings streamSettings = new(0, 1280, 8, 55);
     // The routing id is random and never shown; the code is what the person reads out.
     string sid = Random(16);
-    readonly string code = Random(6);
+    // With Start with Windows on, the PC's fixed code (and no idle end); otherwise a new one every session.
+    readonly string code = fixedCode ?? NewCode();
     ClientWebSocket? ws;
     bool everConnected;
     string? lastProblem;
     volatile bool ended;
     long lastActivity = Environment.TickCount64;
+
+    public static string NewCode() => Random(6);
 
     static string Random(int length) =>
         string.Concat(Enumerable.Range(0, length).Select(_ => CodeAlphabet[RandomNumberGenerator.GetInt32(CodeAlphabet.Length)]));
@@ -275,7 +365,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
 
     public async Task RunAsync(CancellationToken token)
     {
-        _ = WatchIdleAsync(token);
+        if (fixedCode is null) _ = WatchIdleAsync(token);
         var delay = 1;
         while (!ended && !token.IsCancellationRequested)
         {
@@ -332,9 +422,16 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         ended = true;
         StopStream(null);
         var socket = ws;
-        if (socket?.State == WebSocketState.Open)
-            _ = socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "session ended", CancellationToken.None)
-                .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        try
+        {
+            if (socket?.State == WebSocketState.Open)
+                _ = socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "session ended", CancellationToken.None)
+                    .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        catch (Exception e) when (e is ObjectDisposedException or InvalidOperationException or WebSocketException)
+        {
+            // The connection loop disposed the socket meanwhile (it stops at once after the helper's end).
+        }
     }
 
     Task SendHello() => Send(w =>
@@ -380,7 +477,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                 lastProblem = null;
                 if (!everConnected)
                 {
-                    Ui.Session(Display(code));
+                    Ui.Session(Display(code), fixedCode is not null);
                     Ui.Activity("Connected, waiting for your helper", "");
                 }
                 else
@@ -529,6 +626,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                         w.WriteString("t", "end_ack");
                         w.WriteString("id", id);
                     });
+                    ended = true; // so the connection loop stops instead of reporting a lost connection
                     _ = Task.Run(() => Session.End(
                         "Your helper ended the session. Remote access is off, and nothing is left running. Press Start session to begin a new one with a new code.",
                         "Your helper ended the session"));

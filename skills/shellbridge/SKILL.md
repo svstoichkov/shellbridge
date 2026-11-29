@@ -17,7 +17,7 @@ If a tool says shellbridge is not configured, the server is missing the relay's 
 
 ## Workflow
 
-1. Get the session code. Ask the user for the code shown in the shellbridge window (the person at the PC presses Start session to get one). Never guess or try codes: wrong codes are refused and logged, and repeated ones are throttled. `list` shows which PCs have a session on (PC name, user, admin or not, versions) but never their codes.
+1. Get the session code. Ask the user for the code shown in the shellbridge window (the person at the PC presses Start session to get one; a PC set to Start with Windows keeps the same code, which the user may already have). Never guess or try codes: wrong codes are refused and logged, and repeated ones are throttled. `list` shows which PCs have a session on (PC name, user, admin or not, versions) but never their codes.
 2. `connect` with the code checks it with the PC (case and the dash do not matter), and the person's window shows that you connected. Confirm it is the right PC (name, user) when that is not obvious. The server remembers the code for your session only; later tools use it.
 3. Look before you change anything: gather facts with read-only commands first, then tell the user what you found and what you intend to do.
 4. Make the change, then verify it worked with a separate command.
