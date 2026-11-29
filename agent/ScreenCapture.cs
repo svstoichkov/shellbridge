@@ -85,6 +85,51 @@ static unsafe class ScreenCapture
         return size;
     }
 
+    /// <summary>
+    /// A Desktop Duplication image (32-bit BGRA rows <paramref name="pitch"/> bytes apart, of the monitor at x, y)
+    /// scaled to at most maxWidth, with the cursor drawn in, into <paramref name="buffer"/> like <see cref="CaptureFrame"/>.
+    /// </summary>
+    public static (int Width, int Height) ScaleFrame(IntPtr bits, int pitch, int w, int h, int x, int y, int maxWidth, ref byte[] buffer)
+    {
+        var scale = Math.Min(1.0, Math.Clamp(maxWidth, 64, MaxImageWidth) / (double)w);
+        var iw = Math.Max(1, (int)Math.Round(w * scale));
+        var ih = Math.Max(1, (int)Math.Round(h * scale));
+        var screen = GetDC(IntPtr.Zero);
+        var mem = CreateCompatibleDC(screen);
+        var bmi = new BITMAPINFO
+        {
+            Header = new BITMAPINFOHEADER { biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = iw, biHeight = -ih, biPlanes = 1, biBitCount = 32 },
+        };
+        IntPtr dibBits;
+        var dib = CreateDIBSection(mem, &bmi, 0, &dibBits, IntPtr.Zero, 0);
+        var old = SelectObject(mem, dib);
+        try
+        {
+            if (dib == IntPtr.Zero) throw new Win32Exception("could not allocate the frame bitmap");
+            var source = new BITMAPINFO
+            {
+                Header = new BITMAPINFOHEADER { biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = pitch / 4, biHeight = -h, biPlanes = 1, biBitCount = 32 },
+            };
+            SetStretchBltMode(mem, iw == w && ih == h ? 3 /* COLORONCOLOR */ : 4 /* HALFTONE */);
+            SetBrushOrgEx(mem, 0, 0, null);
+            if (StretchDIBits(mem, 0, 0, iw, ih, 0, 0, w, h, bits, &source, 0, SrcCopy) == 0) throw new InvalidOperationException("could not scale the frame");
+            var ci = new CURSORINFO { cbSize = (uint)sizeof(CURSORINFO) };
+            if (GetCursorInfo(&ci) && (ci.flags & 1) != 0) DrawCursor(mem, ci, x, y, scale);
+            GdiFlush();
+            var length = iw * ih * 4;
+            if (buffer.Length < length) buffer = new byte[length];
+            new ReadOnlySpan<byte>((void*)dibBits, length).CopyTo(buffer);
+            return (iw, ih);
+        }
+        finally
+        {
+            SelectObject(mem, old);
+            if (dib != IntPtr.Zero) DeleteObject(dib);
+            DeleteDC(mem);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
     static (int X, int Y, int Width, int Height) Region(CaptureRequest req, List<MonitorInfo> monitors)
     {
         var (vx, vy, vw, vh) = VirtualScreen();

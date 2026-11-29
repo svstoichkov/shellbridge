@@ -34,9 +34,13 @@ static unsafe partial class Jpeg
     }
 
     /// <summary>Encodes a top-down 32-bit BGRA image (the first width × height × 4 bytes of <paramref name="bgra"/>).</summary>
-    public static byte[] EncodeBgra(byte[] bgra, int width, int height, int quality)
+    public static byte[] EncodeBgra(byte[] bgra, int width, int height, int quality) => EncodeBgra(bgra, width * 4, 0, 0, width, height, quality);
+
+    /// <summary>Encodes the rectangle at x, y of a top-down 32-bit BGRA image whose rows are <paramref name="stride"/> bytes apart.</summary>
+    public static byte[] EncodeBgra(byte[] bgra, int stride, int x, int y, int width, int height, int quality)
     {
-        if (bgra.Length < width * height * 4) throw new ArgumentException("the image buffer is too small");
+        if (x < 0 || y < 0 || width < 1 || height < 1 || x * 4 + width * 4 > stride || (long)(y + height - 1) * stride + (x + width) * 4 > bgra.Length)
+            throw new ArgumentException("the rectangle is outside the image");
         lock (Gate)
         {
             if (token == IntPtr.Zero)
@@ -49,7 +53,7 @@ static unsafe partial class Jpeg
             fixed (byte* bits = bgra)
             {
                 IntPtr bitmap;
-                Check(GdipCreateBitmapFromScan0(width, height, width * 4, PixelFormat32bppRGB, (IntPtr)bits, &bitmap), "GdipCreateBitmapFromScan0");
+                Check(GdipCreateBitmapFromScan0(width, height, stride, PixelFormat32bppRGB, (IntPtr)(bits + (long)y * stride + x * 4), &bitmap), "GdipCreateBitmapFromScan0");
                 IntPtr stream = IntPtr.Zero;
                 try
                 {

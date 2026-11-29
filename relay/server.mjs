@@ -66,11 +66,17 @@ const MAX_SESSION_TEXT = 8 * 1024 * 1024; // characters of commands and output k
 const MAX_IMAGES = 20; // screenshots kept per session
 const MAX_IMAGE_BYTES = 150 * 1024 * 1024; // screenshots kept across all sessions
 const MAX_VIEWER_BUFFER = 2 * 1024 * 1024; // a viewer this far behind skips live view frames
+// Images: JPEG tiles of what changed, at most `fps` a second. Video: H.264 at `videoFps` and `bitrate`.
 const VIDEO_PRESETS = {
-  low: { maxWidth: 960, fps: 4, quality: 40 },
-  medium: { maxWidth: 1280, fps: 8, quality: 55 },
-  high: { maxWidth: 1920, fps: 12, quality: 70 },
+  low: { maxWidth: 960, fps: 5, quality: 40, videoFps: 10, bitrate: 600_000 },
+  medium: { maxWidth: 1280, fps: 10, quality: 55, videoFps: 20, bitrate: 1_500_000 },
+  high: { maxWidth: 1920, fps: 15, quality: 70, videoFps: 30, bitrate: 4_000_000 },
 };
+// The admin panel's Custom preset: any of these fields, kept within these limits.
+const CUSTOM_LIMITS = { maxWidth: [320, 4096], fps: [1, 30], quality: [10, 95], videoFps: [1, 60], bitrate: [100_000, 20_000_000] };
+// Not a schedule: the shortest gap between two requests for a whole picture, which are made only when a viewer
+// needs one (it joined a running stream, fell behind, or its decoder failed).
+const REFRESH_MS = 500;
 
 /**
  * sid -> { ws, sid, secret, codeHash, info, ip, connectedAt, lastSeen, busyShells (Set of shell names), uiBusy,
@@ -278,7 +284,7 @@ function newRecord(pc, sid, secretValue, info, ip, connectedAt) {
     knownCode: null,
     operatorAt: null,
     events: [],
-    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, lastFrame: null, controller: null },
+    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, controller: null, prefer: 'video', mode: 'tiles', refreshAt: 0, custom: { ...VIDEO_PRESETS.medium } },
   };
 }
 
@@ -504,7 +510,6 @@ function recordGone(rec, how) {
   if (v.controller) endControl(rec, false);
   v.state = 'off';
   v.stream = 0;
-  v.lastFrame = null;
   v.blocked = false;
   if (how === 'ended') {
     rec.knownCode = null;
@@ -527,11 +532,25 @@ function recordGone(rec, how) {
 /** Tells the panels watching a session where its live view stands, and which of them has control. */
 function videoState(rec) {
   const v = rec.video;
-  const base = { t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked) };
+  const base = { t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, custom: v.custom, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked), mode: v.mode, prefer: v.prefer };
   for (const a of v.viewers) {
     if (a.readyState === a.OPEN) a.send(JSON.stringify({ ...base, control: v.controller === a ? 'mine' : v.controller ? 'other' : null }));
   }
   adminChanged(rec);
+}
+
+/** A panel's Custom settings, each field a whole number within CUSTOM_LIMITS; missing ones from `fallback`. */
+function cleanCustom(c, fallback) {
+  const out = { ...fallback };
+  if (c && typeof c === 'object') {
+    for (const [k, [lo, hi]] of Object.entries(CUSTOM_LIMITS)) if (Number.isFinite(c[k])) out[k] = Math.round(Math.min(Math.max(c[k], lo), hi));
+  }
+  return out;
+}
+
+/** Video only when it was asked for and every viewer's browser can decode H.264; images otherwise. */
+function effectiveMode(v) {
+  return v.prefer === 'video' && v.viewers.size > 0 && [...v.viewers].every((a) => a.h264) ? 'h264' : 'tiles';
 }
 
 /** Starts the agent's frame stream, or changes its settings, with the code the agent already accepted. */
@@ -539,22 +558,27 @@ async function startStream(rec) {
   const s = rec.session;
   const v = rec.video;
   if (!s || !rec.knownCode) return;
-  const wasOn = v.state === 'on';
+  const wasOn = v.state !== 'off'; // on, or starting (a second watch while the first starts)
   const stream = (v.stream = nextStream++);
   v.state = 'starting';
   v.error = null;
   v.blocked = false;
-  v.lastFrame = null;
+  v.mode = effectiveMode(v);
+  for (const a of v.viewers) a.needFull = true; // the agent starts a new stream with a whole picture
   videoState(rec);
+  const p = v.preset === 'custom' ? v.custom : VIDEO_PRESETS[v.preset];
+  const settings = v.mode === 'h264'
+    ? { maxWidth: p.maxWidth, fps: p.videoFps, quality: p.quality, mode: 'h264', bitrate: p.bitrate }
+    : { maxWidth: p.maxWidth, fps: p.fps, quality: p.quality, mode: 'tiles' };
   try {
-    const r = await request(s, { t: 'stream_start', code: rec.knownCode, monitor: v.monitor, ...VIDEO_PRESETS[v.preset] }, 15_000);
+    const r = await request(s, { t: 'stream_start', code: rec.knownCode, monitor: v.monitor, ...settings }, 15_000);
     if (v.stream !== stream) return; // stopped or changed meanwhile
     v.state = 'on';
     v.monitors = Array.isArray(r.monitors)
       ? r.monitors.slice(0, 16).map((m) => ({ width: Number(m.width) || 0, height: Number(m.height) || 0, primary: m.primary === true }))
       : [];
     if (!wasOn) {
-      log('live view started', label(s), v.preset);
+      log('live view started', label(s), v.preset, v.mode);
       addEvent(rec, { kind: 'video', text: 'Live view started' });
     }
   } catch (e) {
@@ -574,7 +598,6 @@ function stopStream(rec) {
   if (v.controller) endControl(rec, false); // the agent ends control with the stream itself
   v.state = 'off';
   v.stream = 0;
-  v.lastFrame = null;
   v.error = null;
   v.blocked = false;
   const s = rec.session;
@@ -586,18 +609,47 @@ function stopStream(rec) {
   videoState(rec);
 }
 
-/** A JPEG frame from an agent: acknowledged (the agent sends the next one only then) and passed to the viewers. */
+/**
+ * A frame from an agent (JPEG tiles or H.264, see LiveStream in the agent): acknowledged (the agent sends the next
+ * one only then) and passed to the viewers. Frames build on the ones before, so a viewer that joined, or fell more
+ * than MAX_VIEWER_BUFFER behind, gets nothing until a frame that gives the whole picture (flag 1), which the
+ * agent is asked for.
+ */
 function onFrame(s, data) {
-  const v = s.rec?.video;
+  const rec = s.rec;
+  const v = rec?.video;
   if (!v || v.state === 'off' || !v.stream) return; // from a stream that was stopped
   send(s.ws, { t: 'frame_ack' });
+  if (data.length < 6) return;
+  const whole = (data[1] & 1) === 1;
   const header = Buffer.alloc(4);
   header.writeUInt32BE(v.stream);
   const frame = Buffer.concat([header, data]);
-  v.lastFrame = frame;
+  let waiting = false;
   for (const a of v.viewers) {
-    if (a.readyState === a.OPEN && a.bufferedAmount < MAX_VIEWER_BUFFER) a.send(frame);
+    if (a.readyState !== a.OPEN) continue;
+    if (a.needFull && !whole) {
+      waiting = true;
+      continue;
+    }
+    if (a.bufferedAmount >= MAX_VIEWER_BUFFER) {
+      a.needFull = true;
+      waiting = true;
+      continue;
+    }
+    a.needFull = false;
+    a.send(frame);
   }
+  if (waiting) refreshStream(rec);
+}
+
+/** Asks the agent for a whole picture next (a keyframe, or a whole frame of tiles), at most every REFRESH_MS. */
+function refreshStream(rec) {
+  const v = rec.video;
+  const now = Date.now();
+  if (!rec.session || !rec.knownCode || v.state !== 'on' || now - v.refreshAt < REFRESH_MS) return;
+  v.refreshAt = now;
+  send(rec.session.ws, { t: 'stream_refresh', id: crypto.randomUUID(), code: rec.knownCode });
 }
 
 /** A panel asks to watch a session: with the code typed into it, or the one the agent already accepted. */
@@ -625,18 +677,26 @@ async function watch(a, msg) {
   if (!rec.knownCode) return reply({ state: 'need_code' });
   if (a.watching && a.watching !== rec.key) unwatch(a);
   a.watching = rec.key;
+  a.h264 = msg.h264 === true; // its browser can decode H.264 (WebCodecs)
+  a.needFull = true;
   const v = rec.video;
   v.viewers.add(a);
-  const preset = Object.hasOwn(VIDEO_PRESETS, msg.preset) ? msg.preset : v.preset;
+  const preset = msg.preset === 'custom' || Object.hasOwn(VIDEO_PRESETS, msg.preset) ? msg.preset : v.preset;
+  const custom = preset === 'custom' ? cleanCustom(msg.custom, v.custom) : v.custom;
+  const customChanged = preset === 'custom' && JSON.stringify(custom) !== JSON.stringify(v.custom);
   const monitor = Number.isInteger(msg.monitor) && msg.monitor >= -1 && msg.monitor < 16 ? msg.monitor : v.monitor;
-  if (v.state === 'off' || preset !== v.preset || monitor !== v.monitor) {
+  const prefer = msg.mode === 'video' || msg.mode === 'images' ? msg.mode : v.prefer;
+  if (v.state === 'off' || preset !== v.preset || customChanged || monitor !== v.monitor || prefer !== v.prefer || effectiveMode({ ...v, prefer }) !== v.mode) {
     v.preset = preset;
+    v.custom = custom;
     v.monitor = monitor;
+    v.prefer = prefer;
     await startStream(rec);
     return;
   }
   videoState(rec);
-  if (v.lastFrame && a.readyState === a.OPEN) a.send(v.lastFrame);
+  v.refreshAt = 0;
+  refreshStream(rec);
 }
 
 function unwatch(a) {
@@ -646,6 +706,7 @@ function unwatch(a) {
   if (rec.video.controller === a) endControl(rec, true);
   rec.video.viewers.delete(a);
   if (rec.video.viewers.size === 0) stopStream(rec);
+  else if (rec.video.state === 'on' && effectiveMode(rec.video) !== rec.video.mode) startStream(rec); // video again, say
   else adminChanged(rec);
 }
 
@@ -1505,7 +1566,7 @@ adminWss.on('connection', (a, req) => {
   a.watching = null;
   a.isAlive = true;
   a.on('pong', () => (a.isAlive = true));
-  a.send(JSON.stringify({ t: 'hello', version: VERSION, presets: VIDEO_PRESETS, sessions: [...records.values()].map(summary) }));
+  a.send(JSON.stringify({ t: 'hello', version: VERSION, presets: VIDEO_PRESETS, customLimits: CUSTOM_LIMITS, sessions: [...records.values()].map(summary) }));
   a.on('message', (data, isBinary) => {
     if (isBinary) return;
     let msg;
@@ -1526,6 +1587,13 @@ adminWss.on('connection', (a, req) => {
       control(a, msg);
     } else if (msg.t === 'rename') {
       renamePc(msg.key, msg.name);
+    } else if (msg.t === 'refresh') {
+      // The panel lost track of the picture (a decoding error): a whole one, please.
+      const rec = records.get(String(msg.key || ''));
+      if (rec && a.watching === rec.key) {
+        a.needFull = true;
+        refreshStream(rec);
+      }
     }
   });
   a.on('close', () => unwatch(a));

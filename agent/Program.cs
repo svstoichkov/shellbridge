@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.14.0";
+    public const string Version = "1.15.0";
 
     static int Main(string[] args)
     {
@@ -270,8 +270,6 @@ static class Session
 /// <summary>The screen area the live view shows, in physical virtual-desktop pixels.</summary>
 sealed record ScreenRegion(int X, int Y, int Width, int Height);
 
-/// <summary>What the live view sends: which monitor (-1: all), how wide, how often and at what JPEG quality.</summary>
-sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Quality);
 
 sealed record SystemInfo(string Host, string User, string Os, bool Elevated, string PowerShell, string Pc)
 {
@@ -336,11 +334,12 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
     readonly SemaphoreSlim sendLock = new(1, 1);
     readonly SemaphoreSlim screenLock = new(1, 1);
-    // Live view: frames go out while the relay's admin panel watches (StreamAsync), one at a time.
+    // Live view: frames go out while the relay's admin panel watches (LiveStream, on its own thread), one at a time.
     readonly object streamGate = new();
     readonly SemaphoreSlim frameAck = new(0, 1);
     CancellationTokenSource? streamCts;
-    StreamSettings streamSettings = new(0, 1280, 8, 55);
+    LiveStream? liveStream;
+    StreamSettings streamSettings = new(0, 1280, 8, 55, false, 1_500_000);
     // Live control from the admin panel: positions arrive as fractions of the live view's frame, this region.
     volatile ScreenRegion? streamRegion;
     volatile bool controlling;
@@ -634,8 +633,10 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     StartStream(new StreamSettings(
                         Math.Clamp(Int(m, "monitor") ?? 0, -1, 15),
                         Math.Clamp(Int(m, "maxWidth") ?? 1280, 320, ScreenCapture.MaxImageWidth),
-                        Math.Clamp(Int(m, "fps") ?? 8, 1, 15),
-                        Math.Clamp(Int(m, "quality") ?? 55, 10, 95)));
+                        Math.Clamp(Int(m, "fps") ?? 8, 1, 60),
+                        Math.Clamp(Int(m, "quality") ?? 55, 10, 95),
+                        m.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "h264",
+                        Math.Clamp(Int(m, "bitrate") ?? 1_500_000, 100_000, 20_000_000)));
                     var monitors = ScreenCapture.Monitors();
                     await TrySend(w =>
                     {
@@ -655,6 +656,9 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     break;
                 case "control":
                     Control(m); // in order, here: each batch is a few SendInput events
+                    break;
+                case "stream_refresh":
+                    liveStream?.Refresh(); // a viewer joined or fell behind: the next frame gives the whole picture
                     break;
                 case "stream_stop":
                     StopStream("Your helper stopped watching your screen");
@@ -953,9 +957,59 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             var token = streamCts.Token;
             Ui.Activity("Your helper is watching your screen live", "");
             Ui.Status(UiState.Ok, "Your helper is watching your screen");
-            _ = Task.Run(() => StreamAsync(token));
+            var stream = liveStream = new LiveStream(() => streamSettings, SendFrame, WaitForAck, StreamBlocked,
+                r => streamRegion = r, text => Ui.Activity(text, ""));
+            new Thread(() => RunStream(stream, token)) { IsBackground = true, Name = "live view" }.Start();
         }
     }
+
+    void RunStream(LiveStream stream, CancellationToken token)
+    {
+        try
+        {
+            stream.Run(token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            if (!ended && !token.IsCancellationRequested) Ui.Activity("The live view stopped: " + Describe(e), "error");
+            lock (streamGate)
+            {
+                if (streamCts?.Token == token)
+                {
+                    streamCts = null;
+                    liveStream = null;
+                }
+            }
+        }
+    }
+
+    void SendFrame(byte[] message)
+    {
+        while (frameAck.Wait(0)) { } // a late ack from before
+        SendBinary(message).GetAwaiter().GetResult();
+    }
+
+    bool WaitForAck(CancellationToken token)
+    {
+        try
+        {
+            return frameAck.Wait(TimeSpan.FromSeconds(10), token);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    void StreamBlocked(string? error) => TrySend(m =>
+    {
+        m.WriteString("t", "stream_status");
+        m.WriteString("state", error is null ? "on" : "blocked");
+        if (error is not null) m.WriteString("error", error);
+    }).GetAwaiter().GetResult();
 
     /// <summary>Stops the frames; <paramref name="activity"/> says so in the window (null when the session or connection ends anyway).</summary>
     void StopStream(string? activity)
@@ -965,6 +1019,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         {
             c = streamCts;
             streamCts = null;
+            liveStream = null;
         }
         if (c is null) return;
         c.Cancel();
@@ -1043,85 +1098,6 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         }
         catch (SemaphoreFullException)
         {
-        }
-    }
-
-    /// <summary>
-    /// Captures the screen up to settings.Fps times a second and sends each changed frame as a binary
-    /// JPEG message, then waits for the relay's frame_ack before the next, so a slow connection gets
-    /// fewer frames instead of a growing queue. Unchanged frames are not sent. While the screen cannot
-    /// be captured (locked, a UAC prompt), the relay gets a stream_status saying why.
-    /// </summary>
-    async Task StreamAsync(CancellationToken token)
-    {
-        var current = Array.Empty<byte>();
-        var previous = Array.Empty<byte>();
-        int pw = 0, ph = 0;
-        StreamSettings? sent = null;
-        string? blocked = null;
-        try
-        {
-            while (!token.IsCancellationRequested && !ended)
-            {
-                var settings = streamSettings;
-                var started = Environment.TickCount64;
-                int w, h;
-                try
-                {
-                    (w, h) = ScreenCapture.CaptureFrame(settings.Monitor, settings.MaxWidth, ref current, out var region);
-                    streamRegion = new ScreenRegion(region.X, region.Y, region.Width, region.Height);
-                }
-                catch (Exception e)
-                {
-                    if (e.Message != blocked)
-                    {
-                        blocked = e.Message;
-                        await TrySend(m =>
-                        {
-                            m.WriteString("t", "stream_status");
-                            m.WriteString("state", "blocked");
-                            m.WriteString("error", e.Message);
-                        });
-                    }
-                    sent = null; // send a frame as soon as the screen is back
-                    await Task.Delay(1000, token);
-                    continue;
-                }
-                if (blocked is not null)
-                {
-                    blocked = null;
-                    await TrySend(m =>
-                    {
-                        m.WriteString("t", "stream_status");
-                        m.WriteString("state", "on");
-                    });
-                }
-
-                var length = w * h * 4;
-                var same = sent == settings && w == pw && h == ph && current.AsSpan(0, length).SequenceEqual(previous.AsSpan(0, length));
-                if (!same)
-                {
-                    var jpeg = Jpeg.EncodeBgra(current, w, h, settings.Quality);
-                    while (frameAck.Wait(0)) { } // a late ack from before
-                    await SendBinary(jpeg);
-                    await frameAck.WaitAsync(TimeSpan.FromSeconds(10), token); // carry on without it after 10 s
-                    (previous, current) = (current, previous);
-                    (pw, ph, sent) = (w, h, settings);
-                }
-                var wait = 1000 / settings.Fps - (int)(Environment.TickCount64 - started);
-                if (wait > 0) await Task.Delay(wait, token);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception e)
-        {
-            if (!ended && !token.IsCancellationRequested) Ui.Activity("The live view stopped: " + Describe(e), "error");
-            lock (streamGate)
-            {
-                if (streamCts?.Token == token) streamCts = null;
-            }
         }
     }
 

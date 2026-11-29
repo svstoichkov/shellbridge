@@ -348,6 +348,9 @@ static unsafe partial class Win32
     public static partial bool StretchBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, uint rop);
 
     [LibraryImport("gdi32.dll")]
+    public static partial int StretchDIBits(IntPtr hdc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, IntPtr bits, BITMAPINFO* info, uint usage, uint rop);
+
+    [LibraryImport("gdi32.dll")]
     public static partial int SetStretchBltMode(IntPtr hdc, int mode);
 
     [LibraryImport("gdi32.dll")]

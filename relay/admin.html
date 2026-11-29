@@ -34,7 +34,7 @@
   .btn.primary:hover { background: var(--accent-hover); }
   .btn:disabled { opacity: 0.5; cursor: default; }
   .btn:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  select, input[type=text], input[type=password] { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 6px 10px; }
+  select, input[type=text], input[type=password], input[type=number] { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 6px 10px; }
 
   /* sign-in */
   #login { min-height: 100%; display: grid; place-items: center; padding: 24px 16px; }
@@ -55,7 +55,8 @@
   .top .grow { flex: 1; }
   .conn { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
   .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px 1fr; }
-  aside { border-right: 1px solid var(--line); background: var(--panel-2); overflow: auto; padding: 12px 10px; }
+  aside { border-right: 1px solid var(--line); background: var(--panel-2); overflow: auto; padding: 12px 10px; display: flex; flex-direction: column; }
+  aside .version { margin: auto 6px 0; padding-top: 12px; color: var(--faint); font-size: 12px; }
   aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 4px 6px 10px; font-weight: 600; }
   aside .empty { color: var(--muted); margin: 6px; font-size: 13px; }
   #list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
@@ -101,6 +102,11 @@
   .stage.controlling { outline: 2px solid var(--accent); outline-offset: 2px; }
   .stage.controlling canvas { cursor: default; touch-action: none; }
   .vhint { color: var(--muted); font-size: 12.5px; margin: -2px 0 8px; }
+  .custom { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin: -2px 0 8px; font-size: 13px; color: var(--muted); }
+  .custom fieldset { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; border: none; margin: 0; padding: 0; }
+  .custom legend { float: left; font-weight: 600; color: var(--text); margin-right: 2px; }
+  .custom label { display: flex; gap: 6px; align-items: center; }
+  .custom input { width: 86px; padding: 4px 8px; }
   .vhint.other { color: var(--warn); }
   .overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; text-align: center; color: #eee; background: rgb(0 0 0 / 0.55); }
   .overlay p { margin: 0; max-width: 460px; }
@@ -168,6 +174,7 @@
       <h2>PCs</h2>
       <ul id="list"></ul>
       <p class="empty" id="list-empty">No PCs yet. A PC shows up here when someone presses Start session in shellbridge.exe.</p>
+      <p class="version" id="version"></p>
     </aside>
     <main>
       <div id="placeholder">Select a PC to see its commands, output and screen activity as they happen.</div>
@@ -194,6 +201,11 @@
               <option value="low">Low quality</option>
               <option value="medium">Medium quality</option>
               <option value="high">High quality</option>
+              <option value="custom">Custom</option>
+            </select>
+            <select id="mode" aria-label="Picture" title="Video is smoother and uses less data; images are sharper on a still screen" hidden>
+              <option value="video">Video</option>
+              <option value="images">Images</option>
             </select>
             <select id="monitor" aria-label="Screen" hidden></select>
             <span class="stats" id="stats"></span>
@@ -201,6 +213,17 @@
             <button class="btn" id="control" type="button" disabled>Take control</button>
             <button class="btn" id="fullscreen" type="button">Full screen</button>
             <button class="btn" id="stop" type="button">Stop</button>
+          </div>
+          <div class="custom" id="custom" hidden>
+            <label>Width up to <input type="number" id="c-width" min="320" max="4096" step="10"> px</label>
+            <fieldset><legend>Images</legend>
+              <label><input type="number" id="c-fps" min="1" max="30"> fps</label>
+              <label>JPEG quality <input type="number" id="c-quality" min="10" max="95"></label>
+            </fieldset>
+            <fieldset><legend>Video</legend>
+              <label><input type="number" id="c-vfps" min="1" max="60"> fps</label>
+              <label><input type="number" id="c-bitrate" min="100" max="20000" step="100"> kbit/s</label>
+            </fieldset>
           </div>
           <p class="vhint" id="control-hint" hidden>Your mouse and keyboard now go to this PC while the view has focus (click it). In full screen, keys like Windows, Alt+Tab and Esc do too (hold Esc to leave full screen). Ctrl+Alt+Del cannot be sent.</p>
           <div class="stage" id="stage" tabindex="0">
@@ -254,7 +277,7 @@ const state = {
   retry: 0,
   // the live view this page asked for
   watching: null, // session key
-  video: { state: 'off', stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, blocked: false, needCode: false },
+  video: { state: 'off', stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, blocked: false, needCode: false, prefer: 'video', mode: null, custom: loadCustom() },
 };
 
 // ---------------------------------------------------------------- sign-in
@@ -344,12 +367,13 @@ function send(msg) {
 function onMessage(msg) {
   switch (msg.t) {
     case 'hello':
+      $('version').textContent = `shellbridge ${msg.version}`;
       state.sessions = new Map(msg.sessions.map((s) => [s.key, s]));
       renderList();
       if (state.selected && state.sessions.has(state.selected)) {
         send({ t: 'subscribe', key: state.selected });
         renderHead();
-        if (state.watching === state.selected) send({ t: 'watch', key: state.watching, preset: state.video.preset, monitor: state.video.monitor });
+        if (state.watching === state.selected) sendWatch();
       } else if (state.selected) {
         select(null);
       }
@@ -609,10 +633,58 @@ document.addEventListener('keydown', (e) => e.key === 'Escape' && ($('lightbox')
 
 const canvas = $('canvas');
 const ctx = canvas.getContext('2d');
-let pending = null;
-let decoding = false;
 let frames = 0;
 let bytes = 0;
+let carries = ''; // what the frames carry, for the stats line
+
+// Whether this browser can decode H.264 (WebCodecs). The relay sends video only when every viewer can.
+const caps = { h264: false };
+(async () => {
+  try {
+    if ('VideoDecoder' in window) caps.h264 = (await VideoDecoder.isConfigSupported({ codec: 'avc1.42E01F', optimizeForLatency: true })).supported === true;
+  } catch {
+    // no WebCodecs: images
+  }
+  renderVideo();
+})();
+
+function sendWatch(code) {
+  const v = state.video;
+  send({ t: 'watch', key: state.watching, preset: v.preset, custom: v.preset === 'custom' ? v.custom : undefined, monitor: v.monitor, mode: v.prefer, h264: caps.h264, code: code || undefined });
+}
+
+// The Custom preset: the fields of a preset, as the relay's VIDEO_PRESETS has them (bitrate shown in kbit/s).
+// This browser remembers them.
+const CUSTOM_FIELDS = [['c-width', 'maxWidth', 1], ['c-fps', 'fps', 1], ['c-quality', 'quality', 1], ['c-vfps', 'videoFps', 1], ['c-bitrate', 'bitrate', 1000]];
+
+function loadCustom() {
+  try {
+    const c = JSON.parse(localStorage.getItem('shellbridge.custom') || 'null');
+    if (c && typeof c === 'object') return { maxWidth: 1280, fps: 10, quality: 55, videoFps: 20, bitrate: 1_500_000, ...c };
+  } catch {
+    // no storage: the defaults
+  }
+  return { maxWidth: 1280, fps: 10, quality: 55, videoFps: 20, bitrate: 1_500_000 };
+}
+
+function renderCustom() {
+  $('custom').hidden = state.video.preset !== 'custom';
+  for (const [id, key, scale] of CUSTOM_FIELDS) if (document.activeElement !== $(id)) $(id).value = String(Math.round(state.video.custom[key] / scale));
+}
+
+for (const [id, key, scale] of CUSTOM_FIELDS) {
+  $(id).addEventListener('change', () => {
+    const n = Number($(id).value);
+    if (!Number.isFinite(n) || n <= 0) return renderCustom();
+    state.video.custom = { ...state.video.custom, [key]: Math.round(n * scale) };
+    try {
+      localStorage.setItem('shellbridge.custom', JSON.stringify(state.video.custom));
+    } catch {
+      // not remembered
+    }
+    if (state.watching && state.video.preset === 'custom') sendWatch();
+  });
+}
 
 function startWatching(code) {
   const key = state.selected;
@@ -622,9 +694,10 @@ function startWatching(code) {
   state.video = { ...state.video, state: 'starting', error: null, blocked: false, needCode: false };
   $('video').hidden = false;
   $('preset').value = state.video.preset;
+  resetPicture();
   renderVideo();
   renderHead();
-  send({ t: 'watch', key, preset: state.video.preset, monitor: state.video.monitor, code: code || undefined });
+  sendWatch(code);
 }
 
 function stopWatching() {
@@ -632,7 +705,7 @@ function stopWatching() {
   if (state.watching) send({ t: 'unwatch' });
   state.watching = null;
   state.video = { ...state.video, state: 'off', stream: 0, error: null, blocked: false, needCode: false };
-  pending = null;
+  resetPicture();
   $('video').hidden = true;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   renderHead();
@@ -644,8 +717,14 @@ function onVideo(msg) {
   v.error = msg.error || null;
   v.blocked = Boolean(msg.blocked);
   v.needCode = msg.state === 'need_code';
-  if (msg.stream !== undefined) v.stream = msg.stream;
+  if (msg.stream !== undefined && msg.stream !== v.stream) {
+    v.stream = msg.stream;
+    resetPicture(); // a new stream starts with a whole picture
+  }
   if (msg.preset) v.preset = msg.preset;
+  if (msg.custom && msg.preset === 'custom') v.custom = msg.custom; // as the relay kept it (within its limits)
+  if (msg.prefer) v.prefer = msg.prefer;
+  v.mode = msg.mode || null;
   if (msg.monitor !== undefined) v.monitor = msg.monitor;
   if (msg.monitors) v.monitors = msg.monitors;
   v.control = msg.control || null;
@@ -667,6 +746,9 @@ function renderVideo() {
   $('code-error').textContent = v.needCode ? v.error || '' : '';
   if (v.needCode) setTimeout(() => $('code').focus(), 0);
   $('preset').value = v.preset;
+  $('mode').hidden = !caps.h264;
+  $('mode').value = v.prefer;
+  renderCustom();
   const mons = v.monitors || [];
   $('monitor').hidden = mons.length < 2;
   if (mons.length >= 2) {
@@ -683,38 +765,154 @@ function renderVideo() {
   if (!control.on && v.control === 'other') $('control-hint').textContent = 'Another admin panel has control of this PC. Take control to take it over.';
 }
 
+// Frames from the relay: [stream (u32 BE)] then the agent's message: [type, flags, width (u16 LE), height (u16 LE)],
+// then for images (type 1) [count (u16 LE)] and per tile [x, y, width, height (u16 LE each), length (u32 LE), JPEG],
+// for video (type 2) H.264 in Annex B. Flag 1: the frame gives the whole picture; flag 2: Desktop Duplication.
+// Each frame builds on the ones before, so none may be skipped: after a gap, wait for a whole picture.
+const tiles = { queue: [], busy: false, ready: false };
+const video = { decoder: null, codec: '', needKey: true, ts: 0 };
+
 function onFrame(buf) {
-  if (!state.watching || buf.byteLength < 5) return;
-  if (new DataView(buf).getUint32(0) !== state.video.stream) return; // from an earlier stream
-  pending = buf;
+  if (!state.watching || buf.byteLength < 10) return;
+  const dv = new DataView(buf);
+  if (dv.getUint32(0) !== state.video.stream) return; // from an earlier stream
   bytes += buf.byteLength - 4;
-  if (!decoding) drawFrames();
+  const type = dv.getUint8(4);
+  const flags = dv.getUint8(5);
+  carries = `${type === 2 ? 'video' : 'images'} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'}`;
+  if (type === 1) pushTiles(buf, flags);
+  else if (type === 2) pushVideo(buf, flags);
 }
 
-async function drawFrames() {
-  decoding = true;
-  while (pending) {
-    const buf = pending;
-    pending = null;
-    try {
-      const bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 4)], { type: 'image/jpeg' }));
-      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-      }
-      ctx.drawImage(bmp, 0, 0);
-      bmp.close();
-      frames++;
-    } catch {
-      // a broken frame: wait for the next
-    }
-  }
-  decoding = false;
+function resetPicture() {
+  tiles.queue = [];
+  tiles.ready = false;
+  closeDecoder();
+  carries = '';
 }
+
+function requestRefresh() {
+  if (state.watching) send({ t: 'refresh', key: state.watching });
+}
+
+function pushTiles(buf, flags) {
+  closeDecoder();
+  if (flags & 1) tiles.queue = []; // a whole picture: whatever still waits is covered by it
+  tiles.queue.push(buf);
+  if (!tiles.busy) drawTiles();
+}
+
+async function drawTiles() {
+  tiles.busy = true;
+  while (tiles.queue.length) {
+    const buf = tiles.queue.shift();
+    const dv = new DataView(buf);
+    const whole = (dv.getUint8(5) & 1) === 1;
+    const w = dv.getUint16(6, true);
+    const h = dv.getUint16(8, true);
+    const n = dv.getUint16(10, true);
+    if (!whole && (!tiles.ready || canvas.width !== w || canvas.height !== h)) continue; // wait for a whole picture
+    const parts = [];
+    let o = 12;
+    for (let i = 0; i < n && o + 12 <= buf.byteLength; i++) {
+      const len = dv.getUint32(o + 8, true);
+      if (o + 12 + len > buf.byteLength) break;
+      parts.push({ x: dv.getUint16(o, true), y: dv.getUint16(o + 2, true), blob: new Blob([new Uint8Array(buf, o + 12, len)], { type: 'image/jpeg' }) });
+      o += 12 + len;
+    }
+    let images;
+    try {
+      images = await Promise.all(parts.map((p) => createImageBitmap(p.blob)));
+    } catch {
+      tiles.ready = false; // a broken tile: start again from a whole picture
+      requestRefresh();
+      continue;
+    }
+    if (whole) {
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      tiles.ready = true;
+    }
+    images.forEach((img, i) => {
+      ctx.drawImage(img, parts[i].x, parts[i].y);
+      img.close();
+    });
+    frames++;
+  }
+  tiles.busy = false;
+}
+
+function closeDecoder() {
+  if (video.decoder && video.decoder.state !== 'closed') video.decoder.close();
+  video.decoder = null;
+  video.needKey = true;
+}
+
+function pushVideo(buf, flags) {
+  tiles.queue = [];
+  tiles.ready = false;
+  const key = (flags & 1) === 1;
+  if (video.needKey && !key) return;
+  const data = new Uint8Array(buf, 10);
+  if (key) {
+    const codec = avcCodec(data);
+    if (!codec) return;
+    if (!video.decoder || codec !== video.codec) {
+      closeDecoder();
+      const decoder = new VideoDecoder({
+        output: drawVideoFrame,
+        error: () => {
+          if (video.decoder !== decoder) return;
+          closeDecoder();
+          requestRefresh();
+        },
+      });
+      decoder.configure({ codec, optimizeForLatency: true });
+      video.decoder = decoder;
+      video.codec = codec;
+    }
+    video.needKey = false;
+  }
+  if (!video.decoder) return;
+  if (video.decoder.decodeQueueSize > 20) {
+    // Far behind: drop what waits and start again from a keyframe.
+    closeDecoder();
+    requestRefresh();
+    return;
+  }
+  video.ts += 33333;
+  video.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: video.ts, data }));
+}
+
+function drawVideoFrame(frame) {
+  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+    canvas.width = frame.displayWidth;
+    canvas.height = frame.displayHeight;
+  }
+  ctx.drawImage(frame, 0, 0);
+  frame.close();
+  frames++;
+}
+
+/** The WebCodecs codec string of an H.264 stream ("avc1.PPCCLL": profile, constraints, level), from its SPS. */
+function avcCodec(data) {
+  const hex = (b) => b.toString(16).padStart(2, '0').toUpperCase();
+  for (let i = 0; i + 6 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) return `avc1.${hex(data[i + 4])}${hex(data[i + 5])}${hex(data[i + 6])}`;
+  }
+  return null;
+}
+
+$('mode').addEventListener('change', () => {
+  state.video.prefer = $('mode').value;
+  if (state.watching) sendWatch();
+});
 
 setInterval(() => {
   if (state.watching && state.video.state === 'on') {
-    $('stats').textContent = `${frames} fps · ${canvas.width}×${canvas.height} · ${Math.round(bytes / 1024)} KB/s`;
+    $('stats').textContent = `${frames} fps · ${canvas.width}×${canvas.height} · ${Math.round(bytes / 1024)} KB/s${carries ? ` · ${carries}` : ''}`;
   }
   frames = 0;
   bytes = 0;
@@ -860,11 +1058,12 @@ $('watch').addEventListener('click', () => (state.watching === state.selected ? 
 $('stop').addEventListener('click', stopWatching);
 $('preset').addEventListener('change', () => {
   state.video.preset = $('preset').value;
-  if (state.watching) send({ t: 'watch', key: state.watching, preset: state.video.preset, monitor: state.video.monitor });
+  renderCustom();
+  if (state.watching) sendWatch();
 });
 $('monitor').addEventListener('change', () => {
   state.video.monitor = Number($('monitor').value);
-  if (state.watching) send({ t: 'watch', key: state.watching, preset: state.video.preset, monitor: state.video.monitor });
+  if (state.watching) sendWatch();
 });
 $('fullscreen').addEventListener('click', () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
