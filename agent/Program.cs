@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.7.0";
+    public const string Version = "1.8.0";
 
     static int Main(string[] args)
     {
@@ -28,12 +28,14 @@ static class Program
         var key = BuildSetting("Shellbridge.AgentKey");
         var startNow = false;
         var idleMinutes = 60;
+        string? updatedFrom = null;
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--relay" && i + 1 < args.Length) relay = args[++i];
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
             else if (args[i] == "--start") startNow = true;
             else if (args[i] == "--idle-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var m)) idleMinutes = Math.Clamp(m, 1, 1440);
+            else if (args[i] == "--updated" && i + 1 < args.Length) updatedFrom = args[++i]; // set by the version this one replaced
         }
 
         var info = SystemInfo.Read();
@@ -50,7 +52,14 @@ static class Program
             MainWindow.EndRequested = () => Session.End(
                 "You ended the session. Remote access is off, and nothing is left running. Press Start session to begin a new one with a new code.",
                 "You ended the session");
-            if (startNow) Session.Start();
+            // A newer version, if the relay offers one, is installed before anything else (see Updater).
+            Updater.Configure(relayUri, BuildSetting("Shellbridge.UpdateKey"), args);
+            Updater.Started(updatedFrom);
+            _ = Task.Run(async () =>
+            {
+                await Updater.CheckAtStartAsync(startNow);
+                if (startNow) Session.Start();
+            });
         }
 
         var code = MainWindow.Run();
@@ -79,6 +88,14 @@ static class Session
     static CancellationTokenSource? cts;
     static Agent? agent;
     static Shells? ps;
+
+    public static bool IsActive
+    {
+        get
+        {
+            lock (Gate) return cts is not null;
+        }
+    }
 
     public static void Configure(Uri relayUri, string agentKey, SystemInfo systemInfo, TimeSpan idle)
     {
@@ -384,10 +401,8 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                 }
                 else if (errorCode == "outdated")
                 {
-                    // Retrying cannot help: the server accepts only its own version.
-                    _ = Task.Run(() => Session.End(
-                        $"This is shellbridge {Program.Version}, and the server only accepts the newest version. Download the current shellbridge.exe from your helper and run that instead.",
-                        "The server refused this version: " + errorText, UiState.Error, "Update needed"));
+                    // Retrying cannot help: the server accepts only its own version. Update, or ask for the current exe.
+                    _ = Task.Run(() => Updater.OnOutdatedAsync(errorText ?? ""));
                     return welcomed;
                 }
                 else

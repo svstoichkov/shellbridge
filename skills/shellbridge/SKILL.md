@@ -23,7 +23,7 @@ If a tool says shellbridge is not configured, the server is missing the relay's 
 4. Make the change, then verify it worked with a separate command.
 5. When the work is done, say so; the person ends the session with End session. Call `end` only if the user asks: it ends the session on the PC (PowerShell is stopped, the window stays open showing that you ended it, and the code stops working).
 
-If a tool fails with "no PC has that session code", the person ended the session or started a new one (which makes a new code), or the session ended by itself after an hour without activity: ask for the current code and `connect` again.
+If a tool fails with "no PC has that session code", the person ended the session or started a new one (which makes a new code), the session ended by itself after an hour without activity, or shellbridge updated itself (after an update of the server, it starts again with a new session and a new code): ask for the current code and `connect` again.
 
 `exec` returns the output and a status line, for example `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]` (the shell and its current folder after the command), plus a note when PowerShell was restarted. It is marked as an error when the command wrote errors, timed out or ended with a non-zero exit code.
 

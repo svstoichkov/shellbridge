@@ -21,6 +21,11 @@ static class Ui
 
     public static void DisableStart() => MainWindow.Post(MainWindow.DisableStart);
 
+    public static void EnableStart() => MainWindow.Post(MainWindow.EnableStart);
+
+    /// <summary>Back to the window's first state: no session, Start session.</summary>
+    public static void Ready() => MainWindow.Post(() => MainWindow.SetIdle(UiState.Idle, "Not started", MainWindow.IdleText));
+
     /// <summary>Adds an activity row and returns its handle for <see cref="Result"/>.</summary>
     public static int Activity(string text, string result = "")
     {
@@ -75,7 +80,7 @@ static unsafe class MainWindow
         TextSecondary = 0x5F5F5F, TextTertiary = 0x8A8A8A, Green = 0x0F7B0F, Amber = 0x005D9D, Red = 0x1C2BC4,
         Accent = 0xB85F00, Gray = 0x8A8A8A;
 
-    const string IdleText =
+    public const string IdleText =
         "Press Start session when your helper asks for it. You will get a session code to give them; they cannot connect without it, and nothing happens until you start.";
     const string ConnectingText = "Connecting to the server… Your session code will appear here.";
     const string ActiveText =
@@ -217,6 +222,8 @@ static unsafe class MainWindow
     }
 
     public static void DisableStart() => EnableWindow(button, false);
+
+    public static void EnableStart() => EnableWindow(button, true);
 
     public static void AddRow(string time, string text, string result)
     {

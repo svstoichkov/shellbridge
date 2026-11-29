@@ -14,7 +14,7 @@ The person at the PC runs `shellbridge.exe` and presses **Start session**. Their
                                                    └──────────── you, in a browser: admin panel
 ```
 
-- **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started.
+- **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started. Built with an update key, it updates itself when the relay offers a newer version signed with that key.
 - **Relay** (`relay/`): a small Node service. Agents connect to `/agent`; you send commands to `/api`, protected by an operator token. It also serves the agent exe for download and, if you give it an admin password, an [admin panel](#admin-panel) at `/admin`: the connected PCs, what your AI agent does on each as it happens, and a live view of a PC's screen.
 - **MCP server and AI skill** (`mcp/`, `skills/shellbridge/`): `mcp/shellbridge_mcp.py` is the operator client, an MCP server through which an AI agent (Claude Code or another MCP client) lists PCs, runs commands, sees the screen and sends input; `SKILL.md` teaches the agent how to work on someone else's PC safely. There is no command-line client.
 
@@ -26,7 +26,8 @@ shellbridge hands out a remote shell on someone's PC, so it is designed so that 
 - **Commands come only from the operator API**, which needs the operator token as well as the code. Keep `/api` off the internet entirely (LAN or VPN only) and expose just `/agent` and the download publicly. A leaked or reverse-engineered agent exe gives nobody the ability to run commands.
 - **The relay is trusted.** It sees each code in the operator's requests, and every command, output and screenshot passes through it unencrypted (inside TLS to each side). The hash it keeps does not protect the code against the relay itself: a code is 6 characters from 32 (30 bits), which a computer runs through in minutes. Whoever controls the relay's host can therefore act on every PC that has a session on. Run it on a machine only you control.
 - **The agent key is not a secret.** It is built into every copy of the exe, so anyone can open `/agent`; it only keeps random scanners away. The relay limits what one address can do there (3 sessions, 6 connections, 30 connection attempts a minute, small messages until an agent has identified itself) and caps the PC details an agent reports.
-- **Nothing persists on their PC.** No service, no startup entry, no files besides the exe. Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
+- **Updates are signed.** An agent built with an update key replaces itself with a newer version only if the file carries a valid signature by the matching private key, which stays on the machine you build on, and only if the version inside the signed file is newer than its own. Whoever controls the relay can serve a file, but cannot make the PCs run code you did not sign, or roll them back to an older version. An agent built without an update key never updates itself.
+- **Nothing persists on their PC.** No service, no startup entry, no files besides the exe (an update replaces it in place). Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
 - **No planted DLLs.** The exe usually runs elevated from the Downloads folder, so it loads Windows DLLs from System32 only, never from its own folder: a DLL dropped next to it cannot run with its rights. PowerShell talks to the agent over a private pipe that only the PowerShell process the agent started may use.
 - **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result, and says when the helper is watching the screen live. The relay logs every connection and session, each command's size and hash (not its text, which may hold secrets) and each input action (not the text typed).
 - **The admin panel is for you alone.** It needs its own password (not the operator token, which every AI session using the MCP server can read), shows commands, output and screenshots that may hold secrets, and keeps them only in the relay's memory. Its live view needs the session code like everything else that touches a PC: nobody sees a screen whose code was never handed out. Keep `/admin` off the internet, like `/api`.
@@ -42,7 +43,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.7.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.8.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -65,7 +66,7 @@ services:
 | `AGENT_KEY` / `AGENT_KEY_FILE` | Key agents must send in `X-Shellbridge-Key` (required) |
 | `OPERATOR_TOKEN` / `OPERATOR_TOKEN_FILE` | Bearer token for `/api` (required) |
 | `ADMIN_TOKEN` / `ADMIN_TOKEN_FILE` | Password of the admin panel at `/admin` (optional; without it the panel is off and the relay keeps no activity or codes) |
-| `EXE_PATH` | Agent exe to offer for download: served at `/<file name>` and listed, with the version read from the exe, on the download page at `/` and in `/downloads.json` (optional) |
+| `EXE_PATH` | Agent exe to offer for download: served at `/<file name>` and listed, with the version read from the exe, on the download page at `/` and in `/downloads.json`, with the update signature from `<EXE_PATH>.sig` if there is one (optional) |
 | `PORT` | Listen port, default `8080` |
 
 Generate the secrets with something like `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
@@ -101,6 +102,18 @@ On Windows with the .NET 10 SDK and Visual Studio's "Desktop development with C+
 ```
 
 This writes `agent/publish/shellbridge.exe` with your relay's address and agent key built in, so the person at the PC only double-clicks it. Copy it to the relay's `EXE_PATH` to offer it for download. A copy built without settings can be pointed at a relay with `shellbridge.exe --relay wss://… --key …`.
+
+### Automatic updates
+
+Give the build an update key and the PCs keep themselves current. Create the key once (PowerShell 7), keep it on the machine you build on and back it up:
+
+```powershell
+$pub = ./agent/sign.ps1 -KeyFile ~/shellbridge-update.key -PublicKey   # creates the key; prints the public key
+./agent/build.ps1 -Relay wss://relay.example.com/agent -AgentKey <AGENT_KEY> -UpdateKey $pub
+./agent/sign.ps1 -KeyFile ~/shellbridge-update.key -Exe agent/publish/shellbridge.exe   # writes shellbridge.exe.sig
+```
+
+Copy `shellbridge.exe.sig` next to the exe at the relay's `EXE_PATH`. From then on an agent checks `/downloads.json` when it starts, and again whenever the relay refuses its version: if the relay offers a newer exe as the version it accepts, the agent downloads it, checks the signature and the version inside the file, puts it in place of its own exe (it must be able to write to its folder, such as Downloads) and starts it. The window says it is updating and opens again by itself in a moment; if the person had pressed Start session, or a session was on, the new version starts a new session with a new code. If anything is wrong (no signature, a signature by another key, an older version, a folder it cannot write to), it says so and asks for the current exe as before. A lost key means a new key, and an exe built with it that every PC has to download by hand once.
 
 ## Operate a PC
 
@@ -187,7 +200,7 @@ Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC
 
 ## Versions
 
-There is no backwards compatibility: the relay accepts only agents and MCP servers of exactly its own version (`relay/package.json`, shown at `/healthz`). An agent of any other version is refused when it connects, and its window asks for the current exe; an older or newer MCP server gets 426 and must be updated. Release the relay, the agent, the MCP server and the skill together, and rebuild the agent for every relay update.
+There is no backwards compatibility: the relay accepts only agents and MCP servers of exactly its own version (`relay/package.json`, shown at `/healthz`). An agent of any other version is refused when it connects: one built with an update key [updates itself](#automatic-updates) to the relay's version if that is newer, any other asks for the current exe; an older or newer MCP server gets 426 and must be updated. Release the relay, the agent, the MCP server and the skill together, and rebuild the agent for every relay update.
 
 ## Limits
 

@@ -841,11 +841,14 @@ const DOWNLOADS = [
 const DOWNLOAD_BY_URL = new Map(DOWNLOADS.map((d) => ['/' + path.basename(d.path), d]));
 const fileInfoCache = new Map();
 
-/** A Windows exe's version from its version resource: ProductVersion without the "+commit" suffix. */
+/**
+ * A Windows exe's version from its version resource: ProductVersion without the "+commit" suffix. The last
+ * match, because resources follow code and data, where the name may also occur as a string.
+ */
 function peVersion(buf) {
   const read = (key) => {
     const k = Buffer.from(key + '\0', 'utf16le');
-    const i = buf.indexOf(k);
+    const i = buf.lastIndexOf(k);
     if (i < 0) return null;
     let j = i + k.length;
     while (j + 1 < buf.length && buf.readUInt16LE(j) === 0) j += 2; // padding before the value
@@ -863,7 +866,28 @@ function peVersion(buf) {
   return file ? file.replace(/(\.0)+$/, '') : null;
 }
 
-/** Name, size, version and SHA-256 of a download, recomputed only when the file changes. */
+/**
+ * The update signature next to a download (<file>.sig: base64 ECDSA P-256 SHA-256 signature of the file,
+ * written by agent/sign.ps1), or null. Agents built with an update key install a new version only with it.
+ */
+function readSignature(file) {
+  try {
+    const sig = fs.readFileSync(`${file}.sig`, 'utf8').trim();
+    return /^[A-Za-z0-9+/]{40,200}={0,2}$/.test(sig) ? sig : null;
+  } catch {
+    return null;
+  }
+}
+
+function mtimeOf(file) {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Name, size, version, SHA-256 and update signature of a download, recomputed only when the file or its signature changes. */
 function downloadInfo(d) {
   let st;
   try {
@@ -872,8 +896,9 @@ function downloadInfo(d) {
     return null;
   }
   if (!st.isFile()) return null;
+  const sigMtime = mtimeOf(`${d.path}.sig`);
   const cached = fileInfoCache.get(d.path);
-  if (cached && cached.mtimeMs === st.mtimeMs) return cached.info;
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.sigMtime === sigMtime) return cached.info;
   const buf = fs.readFileSync(d.path);
   const version = d.path.toLowerCase().endsWith('.exe') ? peVersion(buf) : null;
   const info = {
@@ -886,9 +911,10 @@ function downloadInfo(d) {
     size: st.size,
     modified: st.mtime.toISOString(),
     sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    signature: readSignature(d.path),
   };
   if (version && version !== VERSION) log(`warning: ${info.file} is version ${version}, the relay ${VERSION}; it will be refused until it is rebuilt`);
-  fileInfoCache.set(d.path, { mtimeMs: st.mtimeMs, info });
+  fileInfoCache.set(d.path, { mtimeMs: st.mtimeMs, sigMtime, info });
   return info;
 }
 
