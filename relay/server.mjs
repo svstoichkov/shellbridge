@@ -548,9 +548,9 @@ function cleanCustom(c, fallback) {
   return out;
 }
 
-/** Video only when it was asked for and every viewer's browser can decode H.264; images otherwise. */
+/** What the stream carries: video unless images were asked for. (A PC without an H.264 encoder sends images anyway.) */
 function effectiveMode(v) {
-  return v.prefer === 'video' && v.viewers.size > 0 && [...v.viewers].every((a) => a.h264) ? 'h264' : 'tiles';
+  return v.prefer === 'images' ? 'tiles' : 'h264';
 }
 
 /** Starts the agent's frame stream, or changes its settings, with the code the agent already accepted. */
@@ -658,6 +658,8 @@ async function watch(a, msg) {
   const rec = records.get(key);
   const reply = (fields) => a.readyState === a.OPEN && a.send(JSON.stringify({ t: 'video', key, state: 'off', ...fields }));
   if (!rec || rec.state !== 'connected' || !rec.session) return reply({ error: 'This PC is not connected' });
+  // Every viewer must decode H.264, so one browser without it cannot change the stream for the others.
+  if (msg.h264 !== true) return reply({ error: 'This browser cannot decode H.264 video, which the live view needs: use a current Chrome, Edge, Firefox or Safari.' });
   if (msg.code) {
     if (tooManyFailures()) return reply({ state: 'need_code', error: 'Too many wrong session codes; wait a minute' });
     const code = normalizeCode(msg.code);
@@ -677,7 +679,6 @@ async function watch(a, msg) {
   if (!rec.knownCode) return reply({ state: 'need_code' });
   if (a.watching && a.watching !== rec.key) unwatch(a);
   a.watching = rec.key;
-  a.h264 = msg.h264 === true; // its browser can decode H.264 (WebCodecs)
   a.needFull = true;
   const v = rec.video;
   v.viewers.add(a);
@@ -686,7 +687,7 @@ async function watch(a, msg) {
   const customChanged = preset === 'custom' && JSON.stringify(custom) !== JSON.stringify(v.custom);
   const monitor = Number.isInteger(msg.monitor) && msg.monitor >= -1 && msg.monitor < 16 ? msg.monitor : v.monitor;
   const prefer = msg.mode === 'video' || msg.mode === 'images' ? msg.mode : v.prefer;
-  if (v.state === 'off' || preset !== v.preset || customChanged || monitor !== v.monitor || prefer !== v.prefer || effectiveMode({ ...v, prefer }) !== v.mode) {
+  if (v.state === 'off' || preset !== v.preset || customChanged || monitor !== v.monitor || prefer !== v.prefer) {
     v.preset = preset;
     v.custom = custom;
     v.monitor = monitor;
@@ -706,7 +707,6 @@ function unwatch(a) {
   if (rec.video.controller === a) endControl(rec, true);
   rec.video.viewers.delete(a);
   if (rec.video.viewers.size === 0) stopStream(rec);
-  else if (rec.video.state === 'on' && effectiveMode(rec.video) !== rec.video.mode) startStream(rec); // video again, say
   else adminChanged(rec);
 }
 

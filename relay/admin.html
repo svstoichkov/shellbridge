@@ -203,7 +203,7 @@
               <option value="high">High quality</option>
               <option value="custom">Custom</option>
             </select>
-            <select id="mode" aria-label="Picture" title="Video is smoother and uses less data; images are sharper on a still screen" hidden>
+            <select id="mode" aria-label="Picture" title="Video is smoother and uses less data; images are sharper on a still screen">
               <option value="video">Video</option>
               <option value="images">Images</option>
             </select>
@@ -232,7 +232,7 @@
               <p id="overlay-text"></p>
               <form class="codeform" id="code-form" hidden>
                 <p>Type the session code from this PC's shellbridge window to watch its screen. Once a helper has connected with the code, the panel doesn't need it again.</p>
-                <input id="code" type="text" inputmode="text" autocomplete="off" spellcheck="false" maxlength="8" placeholder="ABC-123" aria-label="Session code">
+                <input id="code" type="text" inputmode="text" autocomplete="off" spellcheck="false" maxlength="7" placeholder="ABC-123" aria-label="Session code">
                 <button class="btn primary" type="submit">Watch</button>
                 <div class="error" id="code-error" role="alert"></div>
               </form>
@@ -466,8 +466,9 @@ function renderHead() {
   const watching = state.watching === s.key;
   $('watch').textContent = watching ? 'Stop live view' : 'Live view';
   $('watch').classList.toggle('primary', !watching);
-  $('watch').disabled = s.state !== 'connected' && !watching;
-  $('watch').title = s.state === 'connected' ? '' : 'The PC is not connected';
+  const noVideo = caps.checked && !caps.h264;
+  $('watch').disabled = (s.state !== 'connected' || noVideo) && !watching;
+  $('watch').title = noVideo ? NO_H264 : s.state === 'connected' ? '' : 'The PC is not connected';
 }
 
 /** A name of the admin's own for the selected PC; empty gives it back its computer name. */
@@ -637,16 +638,20 @@ let frames = 0;
 let bytes = 0;
 let carries = ''; // what the frames carry, for the stats line
 
-// Whether this browser can decode H.264 (WebCodecs). The relay sends video only when every viewer can.
-const caps = { h264: false };
+// Whether this browser can decode H.264 (WebCodecs). The live view needs it: the relay refuses a viewer without.
+const caps = { h264: false, checked: false };
 (async () => {
   try {
     if ('VideoDecoder' in window) caps.h264 = (await VideoDecoder.isConfigSupported({ codec: 'avc1.42E01F', optimizeForLatency: true })).supported === true;
   } catch {
-    // no WebCodecs: images
+    // no WebCodecs: no live view
   }
+  caps.checked = true;
   renderVideo();
+  renderHead();
 })();
+
+const NO_H264 = 'This browser cannot decode H.264 video, which the live view needs: use a current Chrome, Edge, Firefox or Safari.';
 
 function sendWatch(code) {
   const v = state.video;
@@ -746,7 +751,6 @@ function renderVideo() {
   $('code-error').textContent = v.needCode ? v.error || '' : '';
   if (v.needCode) setTimeout(() => $('code').focus(), 0);
   $('preset').value = v.preset;
-  $('mode').hidden = !caps.h264;
   $('mode').value = v.prefer;
   renderCustom();
   const mons = v.monitors || [];
@@ -1068,6 +1072,16 @@ $('monitor').addEventListener('change', () => {
 $('fullscreen').addEventListener('click', () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   else $('stage').requestFullscreen().catch(() => {});
+});
+// The code as the PC's window shows it: capitals, a dash after the third character, as you type or paste.
+$('code').addEventListener('input', () => {
+  const el = $('code');
+  const raw = el.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const formatted = raw.length > 3 ? `${raw.slice(0, 3)}-${raw.slice(3)}` : raw;
+  if (formatted !== el.value) {
+    el.value = formatted;
+    el.setSelectionRange(formatted.length, formatted.length);
+  }
 });
 $('code-form').addEventListener('submit', (e) => {
   e.preventDefault();
