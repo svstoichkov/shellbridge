@@ -271,6 +271,14 @@ static unsafe partial class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool CloseDesktop(IntPtr desktop);
 
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetThreadDesktop(IntPtr desktop);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint message, uint action, IntPtr changeFilterStruct);
+
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetUserObjectInformationW(IntPtr obj, int index, void* info, uint length, uint* needed);

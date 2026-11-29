@@ -16,11 +16,12 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.16.0";
+    public const string Version = "1.17.0";
 
     static int Main(string[] args)
     {
         Native.LoadDllsFromSystem32Only(); // first, before anything loads a DLL by name
+        if (args is ["--service", ..]) return ServiceHost.Run(); // Start with Windows: the service, in session 0
         Native.KeepAwake(); // on the main (UI) thread, which lives as long as the agent
 
         // The relay address and agent key are built in (agent/build.ps1); --relay and --key override them.
@@ -38,7 +39,8 @@ static class Program
             if (args[i] == "--relay" && i + 1 < args.Length) relay = args[++i];
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
             else if (args[i] == "--start") startNow = true;
-            else if (args[i] == "--autostart") autostart = true; // started with Windows (the scheduled task)
+            else if (args[i] == "--autostart") autostart = true; // started with Windows by the scheduled task (before 1.17.0)
+            else if (args[i] == "--helper") UserSession.Helper = true; // started by the service, as SYSTEM, in the session on the screen
             else if (args[i] == "--show") show = true; // with --autostart: open the window instead of the notification area
             else if (args[i] == "--tray") trayFlag = true; // for testing: the always-on window behaviour without Start with Windows
             else if (args[i] == "--idle-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var m)) idleMinutes = Math.Clamp(m, 1, 1440);
@@ -49,12 +51,46 @@ static class Program
 
         var info = SystemInfo.Read();
 
-        // Start with Windows: one always-on agent per Windows session, the copy installed in Program Files,
-        // which starts its session with the PC's fixed code at once.
+        // Start with Windows: the service's helper is the always-on agent of the session on the screen, the copy
+        // installed in Program Files, which starts its session with the PC's fixed code at once.
         AlwaysOn.Load();
+        if (AlwaysOn.Active && !UserSession.Helper)
+        {
+            if (ServiceHost.IsInstalled())
+            {
+                // Run by the person while the service's helper is up (or the old task's leftover): show that one.
+                if (!autostart) AlwaysOn.ShowRunning();
+                return 0;
+            }
+            if (autostart || AlwaysOn.RunningInstalled)
+            {
+                // Start with Windows from before 1.17.0 (a scheduled task) becomes the service.
+                try
+                {
+                    AlwaysOn.MoveToService();
+                    return 0;
+                }
+                catch (Exception)
+                {
+                    // carries on as before; tried again at the next start
+                }
+            }
+        }
+        if (UserSession.Helper && !AlwaysOn.Active)
+        {
+            // A service without its fixed code (half removed): finish removing it rather than run as SYSTEM.
+            try
+            {
+                ServiceHost.Uninstall();
+            }
+            catch (Exception)
+            {
+            }
+            return 0;
+        }
         if (AlwaysOn.Active)
         {
-            if (!AlwaysOn.TakeInstance(waitForPrevious: updatedFrom is not null))
+            if (!AlwaysOn.TakeInstance(waitForPrevious: updatedFrom is not null || UserSession.Helper))
             {
                 AlwaysOn.ShowRunning();
                 return 0;
@@ -81,7 +117,7 @@ static class Program
 
         // The always-on copy lives in the notification area: closing hides it, and at sign-in it starts there.
         var tray = AlwaysOn.Active || trayFlag;
-        MainWindow.Create(info, trayMode: tray, startHidden: (autostart || trayFlag) && !show);
+        MainWindow.Create(info, trayMode: tray, startHidden: (autostart || trayFlag || UserSession.Helper) && !show);
         MainWindow.AlwaysOnRequested = SetAlwaysOn;
         if (!Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) || relayUri.Scheme is not ("wss" or "ws") || string.IsNullOrWhiteSpace(key))
         {
@@ -121,31 +157,18 @@ static class Program
             {
                 AlwaysOn.TurnOn();
                 Ui.Activity("Start with Windows is on: this PC is now always reachable with a fixed code", "done");
-                if (AlwaysOn.RunningInstalled)
-                {
-                    AlwaysOn.TakeInstance(false);
-                    Ui.TrayMode(true);
-                    Session.End("Starting the always-on session…", "Restarting the session with the fixed code", UiState.Busy, "Starting…");
-                    Session.Start();
-                }
-                else
-                {
-                    // The installed copy takes over: it is the one Windows starts, and the one that updates.
-                    Session.End("Starting the always-on copy of shellbridge…", "Handing over to the installed copy", UiState.Busy, "Starting…");
-                    AlwaysOn.StartInstalled();
-                    Environment.Exit(0);
-                }
+                // The service's helper takes over: it is the one Windows starts, and the one that updates.
+                Session.End("Starting the shellbridge service…", "Handing over to the service", UiState.Busy, "Starting…");
+                Thread.Sleep(500); // lets the window show the last row
+                Environment.Exit(0);
             }
             else
             {
                 var wasOn = Session.IsActive;
-                AlwaysOn.TurnOff();
+                Ui.Activity("Turning Start with Windows off: the fixed code stops working and shellbridge closes", "");
+                if (wasOn) Session.End("Start with Windows is off: this PC is no longer always reachable.", "The always-on session ended");
+                AlwaysOn.TurnOff(); // the helper: removing the service stops this process
                 Ui.TrayMode(trayFlag);
-                Ui.Activity("Start with Windows is off: the fixed code no longer works", "done");
-                if (wasOn)
-                    Session.End(
-                        "Start with Windows is off, so this PC is no longer always reachable and its fixed code stopped working. Press Start session to begin a session with a new code.",
-                        "The always-on session ended");
             }
         }
         catch (Exception e)
@@ -273,11 +296,12 @@ sealed record ScreenRegion(int X, int Y, int Width, int Height);
 
 sealed record SystemInfo(string Host, string User, string Os, bool Elevated, string PowerShell, string Pc)
 {
+    // The service's helper is SYSTEM: it reports whoever is signed in to its session, and whether PowerShell runs elevated.
     public static SystemInfo Read() => new(
         Environment.MachineName,
-        $"{Environment.UserDomainName}\\{Environment.UserName}",
+        UserSession.Helper ? UserSession.SignedIn() ?? "nobody signed in" : $"{Environment.UserDomainName}\\{Environment.UserName}",
         OsName(),
-        Environment.IsPrivilegedProcess,
+        UserSession.Helper ? UserSession.PowerShellElevated() : Environment.IsPrivilegedProcess,
         "",
         PcId());
 
@@ -484,6 +508,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         w.WriteString("os", info.Os);
         w.WriteString("pc", info.Pc);
         w.WriteBoolean("elevated", info.Elevated);
+        w.WriteBoolean("service", UserSession.Helper); // Start with Windows: secure screens and Ctrl+Alt+Del
         w.WriteString("ps", info.PowerShell);
         w.WriteString("agent", Program.Version); // the relay accepts only its own version
     });
@@ -1059,6 +1084,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             Ui.Status(UiState.Ok, "Your helper is controlling this PC");
         }
         var inputs = new List<Win32.INPUT>();
+        var sas = false;
         foreach (var e in events.EnumerateArray())
         {
             if (e.ValueKind != JsonValueKind.Object) continue;
@@ -1078,9 +1104,29 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     inputs.Add(InputSim.LiveKey(scan, e.TryGetProperty("e", out var x) && x.ValueKind == JsonValueKind.True,
                         e.TryGetProperty("up", out var up) && up.ValueKind == JsonValueKind.True));
                     break;
+                case "sas":
+                    sas = true;
+                    break;
             }
         }
-        if (!InputSim.SendLive(inputs) && !controlBlockedReported)
+        if (UserSession.Helper)
+        {
+            try
+            {
+                Desktop.EnsureInteractive(); // onto the desktop showing: the sign-in, lock or UAC screen too
+            }
+            catch (InvalidOperationException)
+            {
+                // SendLive reports it
+            }
+        }
+        if (sas)
+        {
+            // Only the service may send Ctrl+Alt+Del (Windows' rule).
+            if (UserSession.Helper && ServiceHost.SignalSas()) Ui.Activity("Your helper pressed Ctrl+Alt+Del", "");
+            else Ui.Activity("Your helper tried Ctrl+Alt+Del, which needs Start with Windows", "blocked");
+        }
+        if (inputs.Count > 0 && !InputSim.SendLive(inputs) && !controlBlockedReported)
         {
             controlBlockedReported = true;
             Ui.Activity("Windows blocked your helper's input (a window running as administrator, or a secure screen)", "blocked");

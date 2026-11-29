@@ -91,34 +91,23 @@ sealed class PowerShellHost : IDisposable
         // A disposed host belongs to an ended session and must not come back.
         ObjectDisposedException.ThrowIf(disposed, this);
         var name = "shellbridge-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        string[] args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", Bootstrap.Replace("{PIPE}", name).ReplaceLineEndings("\n")];
 
-        var psi = new ProcessStartInfo(PowerShellExe)
+        // The service's helper runs as SYSTEM: PowerShell runs as the person signed in to its session instead.
+        var token = UserSession.Helper ? UserSession.PowerShellToken(out _) : IntPtr.Zero;
+        Process p;
+        try
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        };
-        foreach (var a in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command" })
-            psi.ArgumentList.Add(a);
-        psi.ArgumentList.Add(Bootstrap.Replace("{PIPE}", name).ReplaceLineEndings("\n"));
-
-        var p = Process.Start(psi) ?? throw new InvalidOperationException("powershell.exe did not start");
-        proc = p;
-        job = new Job();
-        job.Add(p);
-        p.StandardInput.Close();
-        p.OutputDataReceived += (_, e) => AddStray(e.Data);
-        p.ErrorDataReceived += (_, e) => AddStray(e.Data);
-        p.BeginOutputReadLine();
-        p.BeginErrorReadLine();
+            if (token != IntPtr.Zero) p = StartAsUser(token, name, args);
+            else p = StartHere(name, args);
+        }
+        finally
+        {
+            if (token != IntPtr.Zero) UserSession.CloseHandle(token);
+        }
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var connect = pipe.WaitForConnectionAsync(cts.Token);
+        var connect = pipe!.WaitForConnectionAsync(cts.Token);
         if (await Task.WhenAny(connect, p.WaitForExitAsync()) != connect)
             throw new InvalidOperationException("powershell.exe exited while starting. " + TakeStray());
         await connect;
@@ -137,6 +126,92 @@ sealed class PowerShellHost : IDisposable
             Cwd = doc.RootElement.TryGetProperty("d", out var d) ? d.GetString() ?? "" : "";
         }
         TakeStray();
+    }
+
+    /// <summary>PowerShell as this process's user, the usual case.</summary>
+    Process StartHere(string name, string[] args)
+    {
+        pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var psi = new ProcessStartInfo(PowerShellExe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        var p = Process.Start(psi) ?? throw new InvalidOperationException("powershell.exe did not start");
+        proc = p;
+        job = new Job();
+        job.Add(p);
+        p.StandardInput.Close();
+        p.OutputDataReceived += (_, e) => AddStray(e.Data);
+        p.ErrorDataReceived += (_, e) => AddStray(e.Data);
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
+        return p;
+    }
+
+    /// <summary>
+    /// PowerShell as the owner of <paramref name="token"/> (the helper's signed-in person), in their environment and
+    /// profile folder, with a pipe only SYSTEM and they may open, in the job before it runs.
+    /// </summary>
+    Process StartAsUser(IntPtr token, string name, string[] args)
+    {
+        using (var identity = new System.Security.Principal.WindowsIdentity(token))
+            pipe = UserProcess.PipeFor(name, identity.User?.Value ?? throw new InvalidOperationException("cannot tell who is signed in"));
+        job = new Job();
+        var env = UserProcess.Environment(token);
+        UserProcess.Started started;
+        try
+        {
+            started = UserProcess.Create(token, PowerShellExe, args, UserProcess.ProfileFolder(token), env, redirect: true, job);
+        }
+        finally
+        {
+            UserProcess.FreeEnvironment(env);
+        }
+        try
+        {
+            var p = Process.GetProcessById(started.Id);
+            _ = p.Handle; // opened while ours still holds the process, so the id cannot be reused meanwhile
+            proc = p;
+            ReadStray(started.Stdout!);
+            ReadStray(started.Stderr!);
+            return p;
+        }
+        catch (ArgumentException)
+        {
+            throw new InvalidOperationException("powershell.exe exited while starting.");
+        }
+        finally
+        {
+            UserSession.CloseHandle(started.Process);
+        }
+    }
+
+    void ReadStray(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
+    {
+        var reader = new StreamReader(new FileStream(handle, FileAccess.Read, 4096, false), Utf8);
+        Task.Factory.StartNew(() =>
+        {
+            try
+            {
+                string? line;
+                while ((line = reader.ReadLine()) is not null) AddStray(line);
+            }
+            catch (Exception)
+            {
+                // closed with PowerShell
+            }
+            finally
+            {
+                reader.Dispose();
+            }
+        }, TaskCreationOptions.LongRunning);
     }
 
     public async Task<ExecResult> ExecAsync(string code, int timeoutSeconds)

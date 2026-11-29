@@ -90,9 +90,9 @@ static unsafe class MainWindow
         "Press Start session when your helper asks for it. You will get a session code to give them; they cannot connect without it, and nothing happens until you start.";
     const string ConnectingText = "Connecting to the server… Your session code will appear here.";
     const string AlwaysOnText =
-        "This PC is always reachable: shellbridge starts with Windows and keeps this session on, with this code, so your helper can connect at any time. With it they can see this screen, use the mouse and keyboard, and run commands. Everything they do is listed below. Closing this window keeps shellbridge running in the notification area; untick Start with Windows to turn this off.";
+        "This PC is always reachable: shellbridge runs as a Windows service from the moment the PC starts and keeps this session on, with this code, so your helper can connect at any time, also before anyone signs in. With it they can see this screen (the sign-in screen, the lock screen and administrator prompts too), use the mouse and keyboard, press Ctrl+Alt+Del and run commands. Everything they do is listed below. Closing this window keeps shellbridge running in the notification area; untick Start with Windows to turn this off.";
     const string ConfirmAlwaysOn =
-        "Make this PC always reachable?\n\nshellbridge will start with Windows, as administrator, and keep a session on with a code that stays the same. Your helper can then connect with that code at any time and see this screen, use the mouse and keyboard and run commands, without asking you first.\n\nUntick Start with Windows to turn it off; the code then stops working.";
+        "Make this PC always reachable?\n\nshellbridge will be installed as a Windows service that starts with the PC, before anyone signs in, and keeps a session on with a code that stays the same. Your helper can then connect with that code at any time, without asking you first: see the screen, including the sign-in screen, the lock screen and administrator prompts, use the mouse and keyboard, press Ctrl+Alt+Del, and run commands as you (or, when nobody is signed in, as the system).\n\nUntick Start with Windows to turn it off: the service is removed and the code stops working.";
     const string ActiveText =
         "Give your helper this session code. With it they can see this screen, use the mouse and keyboard, and run commands while the session is on. Everything they do is listed below. Press End session to stop; it also ends by itself after an hour without activity.";
 
@@ -146,6 +146,13 @@ static unsafe class MainWindow
 
         hwnd = CreateWindowExW(0, ClassName, "Remote support", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             unchecked((int)0x80000000), unchecked((int)0x80000000), 600, 600, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+        if (UserSession.Helper)
+        {
+            // The helper runs as SYSTEM, so Windows drops messages from the person's programs to this window (UIPI);
+            // let through only Explorer's notification area messages and the request to show it.
+            foreach (var m in new[] { Tray.CallbackMessage, Tray.TaskbarCreated, Shellbridge.AlwaysOn.ShowMessage })
+                if (m != 0) ChangeWindowMessageFilterEx(hwnd, m, 1 /* MSGFLT_ALLOW */, IntPtr.Zero);
+        }
         dpi = Math.Max(96, GetDpiForWindow(hwnd));
         CreateFonts();
 
@@ -160,7 +167,7 @@ static unsafe class MainWindow
         button = CreateWindowExW(0, "BUTTON", "Start session", WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x1 /* BS_DEFPUSHBUTTON */,
             0, 0, 10, 10, hwnd, IdButton, instance, IntPtr.Zero);
         // A plain BS_CHECKBOX: its tick changes only once Start with Windows really changed.
-        alwaysOn = CreateWindowExW(0, "BUTTON", info.Elevated ? "Start with Windows" : "Start with Windows (needs administrator)",
+        alwaysOn = CreateWindowExW(0, "BUTTON", Environment.IsPrivilegedProcess ? "Start with Windows" : "Start with Windows (needs administrator)",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x2 /* BS_CHECKBOX */, 0, 0, 10, 10, hwnd, IdAlwaysOn, instance, IntPtr.Zero);
         SetAlwaysOn(Shellbridge.AlwaysOn.Code is not null);
         ApplyFonts();
@@ -266,7 +273,7 @@ static unsafe class MainWindow
     public static void SetAlwaysOn(bool on)
     {
         SendMessageW(alwaysOn, 0x00F1 /* BM_SETCHECK */, on ? 1 : 0, IntPtr.Zero);
-        EnableWindow(alwaysOn, info.Elevated);
+        EnableWindow(alwaysOn, Environment.IsPrivilegedProcess);
     }
 
     /// <summary>The box was clicked: ticking asks the person first, since it makes the PC reachable without them.</summary>
@@ -305,6 +312,11 @@ static unsafe class MainWindow
     {
         try
         {
+            if (msg == Shellbridge.AlwaysOn.ShowMessage && msg != 0)
+            {
+                if (trayMode) Restore(); // another copy was started: the always-on one shows itself instead
+                return IntPtr.Zero;
+            }
             if (msg == Tray.TaskbarCreated && msg != 0 && trayMode)
             {
                 Tray.Add(h, trayIcon, "shellbridge: this PC is always reachable for remote support"); // Explorer restarted
@@ -320,7 +332,7 @@ static unsafe class MainWindow
                     }
                     else if (mouse == 0x0205) // WM_RBUTTONUP
                     {
-                        var command = Tray.ShowMenu(h);
+                        var command = Tray.ShowMenu(h, quit: !UserSession.Helper); // the service would start the helper again
                         if (command == Tray.CommandOpen) Restore();
                         else if (command == Tray.CommandQuit) DestroyWindow(h);
                     }

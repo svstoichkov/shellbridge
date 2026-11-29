@@ -81,15 +81,18 @@ static unsafe partial class Tray
     }
 
     /// <summary>The icon's menu at the pointer; returns the command chosen, or 0.</summary>
-    public static int ShowMenu(IntPtr hwnd)
+    public static int ShowMenu(IntPtr hwnd, bool quit = true)
     {
         var menu = CreatePopupMenu();
         if (menu == IntPtr.Zero) return 0;
         try
         {
             AppendMenuW(menu, 0, CommandOpen, "Open shellbridge");
-            AppendMenuW(menu, 0x800 /* MF_SEPARATOR */, 0, null);
-            AppendMenuW(menu, 0, CommandQuit, "Quit (this PC stops being reachable until you sign in again)");
+            if (quit)
+            {
+                AppendMenuW(menu, 0x800 /* MF_SEPARATOR */, 0, null);
+                AppendMenuW(menu, 0, CommandQuit, "Quit (this PC stops being reachable until you sign in again)");
+            }
             SetMenuDefaultItem(menu, CommandOpen, 0);
             POINT pt;
             GetCursorPos(&pt);

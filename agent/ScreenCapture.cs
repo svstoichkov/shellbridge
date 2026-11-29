@@ -228,6 +228,11 @@ static unsafe class Desktop
 
     public static void EnsureInteractive()
     {
+        if (UserSession.Helper)
+        {
+            FollowInput(); // SYSTEM sees and controls the secure screens too
+            return;
+        }
         // The lock screen runs on the normal desktop, so the desktop check below does not see it.
         if (IsLocked()) throw new InvalidOperationException(LockedMessage);
         var desk = OpenInputDesktop(0, false, 0x0001); // DESKTOP_READOBJECTS
@@ -246,6 +251,40 @@ static unsafe class Desktop
         {
             CloseDesktop(desk);
         }
+    }
+
+    [ThreadStatic] static IntPtr attached;
+    [ThreadStatic] static string? attachedName;
+
+    /// <summary>
+    /// The service's helper (SYSTEM) moves the calling thread to whichever desktop is showing: the normal one, or
+    /// the secure one of the sign-in screen, the lock screen, UAC prompts and Ctrl+Alt+Del, so capture and input
+    /// reach it. The threads that call this own no windows (the window has its own thread), as SetThreadDesktop requires.
+    /// </summary>
+    static void FollowInput()
+    {
+        var desk = OpenInputDesktop(0, false, 0x10000000 /* GENERIC_ALL */);
+        if (desk == IntPtr.Zero) throw new InvalidOperationException("The screen being shown cannot be opened.");
+        var name = Name(desk);
+        if (attached != IntPtr.Zero && name == attachedName)
+        {
+            CloseDesktop(desk);
+            return;
+        }
+        if (!SetThreadDesktop(desk))
+        {
+            CloseDesktop(desk);
+            throw new InvalidOperationException("Could not switch to the screen being shown.");
+        }
+        if (attached != IntPtr.Zero) CloseDesktop(attached);
+        (attached, attachedName) = (desk, name);
+    }
+
+    static string Name(IntPtr desk)
+    {
+        var name = stackalloc char[64];
+        uint needed;
+        return GetUserObjectInformationW(desk, 2 /* UOI_NAME */, name, 128, &needed) ? new string(name) : "";
     }
 
     /// <summary>Whether this Windows session is locked (WTSSessionInfoEx, SessionFlags 0 = locked).</summary>

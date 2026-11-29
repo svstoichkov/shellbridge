@@ -146,9 +146,11 @@ sealed class Job : IDisposable
             throw new Win32Exception();
     }
 
-    public void Add(Process process)
+    public void Add(Process process) => Add(process.Handle);
+
+    public void Add(IntPtr process)
     {
-        if (!Native.AssignProcessToJobObject(handle, process.Handle)) throw new Win32Exception();
+        if (!Native.AssignProcessToJobObject(handle, process)) throw new Win32Exception();
     }
 
     public void Dispose()

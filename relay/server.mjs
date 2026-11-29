@@ -374,6 +374,7 @@ function summary(rec) {
     user: rec.info.user,
     os: rec.info.os,
     elevated: rec.info.elevated,
+    service: rec.info.service === true,
     ps: rec.info.ps,
     agent: rec.info.agent,
     ip: rec.ip,
@@ -725,6 +726,7 @@ function cleanControl(list) {
     else if ((e.k === 'down' || e.k === 'up') && [0, 1, 2].includes(e.b)) out.push({ k: e.k, b: e.b });
     else if (e.k === 'wheel' && Number.isInteger(e.d)) out.push({ k: 'wheel', d: n(e.d, -2400, 2400), h: e.h === true });
     else if (e.k === 'key' && Number.isInteger(e.s) && e.s > 0 && e.s < 0x80) out.push({ k: 'key', s: e.s, e: e.e === true, up: e.up === true });
+    else if (e.k === 'sas') out.push({ k: 'sas' }); // Ctrl+Alt+Del, sent by the service of a Start with Windows PC
   }
   return out;
 }
@@ -749,6 +751,10 @@ function control(a, msg) {
     log(taken ? 'control taken over' : 'control started', label(rec.session), a.ip);
     addEvent(rec, { kind: 'control', text: `Took control of the mouse and keyboard (admin panel, ${a.ip})` });
     videoState(rec);
+  }
+  if (events.some((e) => e.k === 'sas')) {
+    log('ctrl+alt+del', label(rec.session), a.ip);
+    addEvent(rec, { kind: 'control', text: 'Sent Ctrl+Alt+Del' });
   }
   send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events });
 }
@@ -859,6 +865,7 @@ wss.on('connection', (ws, req) => {
           user: field(msg.user),
           os: field(msg.os),
           elevated: msg.elevated === true,
+          service: msg.service === true, // Start with Windows: the service's helper (secure screens, Ctrl+Alt+Del)
           ps: field(msg.ps),
           agent: field(msg.agent),
         },

@@ -63,7 +63,7 @@ Actions for `act`: `click X Y`, `click X Y double`, `click X Y right`, `move X Y
 - **Size.** The primary monitor is scaled to 1280 px wide by default. `monitor` picks another monitor and `all` the whole desktop; the result lists the monitors when there are several.
 - **The mouse pointer is drawn in** screenshots, and its position is reported.
 - **Typing goes to the focused control.** Click into the field first (in the same batch), then type.
-- **Locked and secure screens.** When the PC is locked, or shows a UAC prompt or the sign-in screen, screenshots and input fail with a message saying so: ask the person to deal with it. PowerShell keeps working meanwhile (and runs elevated when the agent is, so UAC prompts can often be avoided).
+- **Locked and secure screens.** When the PC is locked, or shows a UAC prompt or the sign-in screen, screenshots and input fail with a message saying so: ask the person to deal with it. PowerShell keeps working meanwhile (and runs elevated when the agent is, so UAC prompts can often be avoided). A PC with Start with Windows on (its service) is the exception: screenshots and input work on those screens too, and it is reachable before anyone signs in, when PowerShell runs as SYSTEM.
 - **Elevated windows** (Task Manager, admin tools, installers) ignore input from a non-elevated agent: the tools report that Windows blocked the input. `connect` shows whether the agent is an administrator.
 - The person may be using the PC at the same time. Ask them to keep their hands off the mouse and keyboard while you work, and say what you are about to do before clicking through something that matters.
 

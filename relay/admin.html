@@ -95,7 +95,7 @@
   .vbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
   .vbar .grow { flex: 1; }
   .vbar .stats { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  .stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; display: grid; place-items: center; min-height: 160px; height: 52vh; }
+  .stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-height: 160px; height: 52vh; }
   .stage canvas { max-width: 100%; max-height: 100%; display: block; }
   .stage:fullscreen { height: 100%; border-radius: 0; }
   .stage:focus { outline: none; }
@@ -211,6 +211,7 @@
             <span class="stats" id="stats"></span>
             <span class="grow"></span>
             <button class="btn" id="control" type="button" disabled>Take control</button>
+            <button class="btn" id="sas" type="button" title="Sends Ctrl+Alt+Del: the sign-in screen, or the security options. Only on a PC with Start with Windows on." hidden disabled>Ctrl+Alt+Del</button>
             <button class="btn" id="fullscreen" type="button">Full screen</button>
             <button class="btn" id="stop" type="button">Stop</button>
           </div>
@@ -764,6 +765,9 @@ function renderVideo() {
   }
   if (v.state !== 'on') $('stats').textContent = '';
   $('control').disabled = v.state !== 'on';
+  const pc = state.sessions.get(state.watching || state.selected);
+  $('sas').hidden = !(pc && pc.service);
+  $('sas').disabled = v.state !== 'on';
   $('control-hint').hidden = !control.on && v.control !== 'other';
   $('control-hint').classList.toggle('other', !control.on && v.control === 'other');
   if (!control.on && v.control === 'other') $('control-hint').textContent = 'Another admin panel has control of this PC. Take control to take it over.';
@@ -1057,6 +1061,10 @@ document.addEventListener('fullscreenchange', () => {
 });
 
 $('control').addEventListener('click', () => setControl(!control.on));
+// Ctrl+Alt+Del cannot be typed through (Windows keeps it), so it is a button: the PC's service sends it.
+$('sas').addEventListener('click', () => {
+  if (state.watching) send({ t: 'control', key: state.watching, events: [{ k: 'sas' }] });
+});
 
 $('watch').addEventListener('click', () => (state.watching === state.selected ? stopWatching() : startWatching()));
 $('stop').addEventListener('click', stopWatching);

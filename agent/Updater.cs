@@ -412,6 +412,12 @@ static class Updater
     /// </summary>
     static void Restart(string path, bool newSession)
     {
+        if (UserSession.Helper)
+        {
+            // The service's helper: the service starts again from the new exe, and starts the new helper.
+            if (!ServiceHost.SignalRestart()) throw new InvalidOperationException("the shellbridge service did not answer");
+            return;
+        }
         var psi = new ProcessStartInfo(path) { UseShellExecute = false, WorkingDirectory = Environment.CurrentDirectory };
         for (var i = 0; i < commandLine.Length; i++)
         {
