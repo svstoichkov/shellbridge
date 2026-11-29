@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.18.0";
+    public const string Version = "1.19.0";
 
     static int Main(string[] args)
     {
@@ -672,6 +672,8 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                         foreach (var mon in monitors)
                         {
                             w.WriteStartObject();
+                            w.WriteNumber("x", mon.X);
+                            w.WriteNumber("y", mon.Y);
                             w.WriteNumber("width", mon.Width);
                             w.WriteNumber("height", mon.Height);
                             w.WriteBoolean("primary", mon.Primary);

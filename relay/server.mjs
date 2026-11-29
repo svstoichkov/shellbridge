@@ -580,7 +580,7 @@ async function startStream(rec) {
     if (v.stream !== stream) return; // stopped or changed meanwhile
     v.state = 'on';
     v.monitors = Array.isArray(r.monitors)
-      ? r.monitors.slice(0, 16).map((m) => ({ width: Number(m.width) || 0, height: Number(m.height) || 0, primary: m.primary === true }))
+      ? r.monitors.slice(0, 16).map((m) => ({ x: Number(m.x) || 0, y: Number(m.y) || 0, width: Number(m.width) || 0, height: Number(m.height) || 0, primary: m.primary === true }))
       : [];
     if (!wasOn) {
       log('live view started', label(s), v.preset);

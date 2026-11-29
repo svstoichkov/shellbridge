@@ -27,7 +27,7 @@ import urllib.parse
 from pathlib import Path
 
 # The relay accepts only an operator client of exactly its own version.
-VERSION = '1.18.0'
+VERSION = '1.19.0'
 CONFIG_FILE = Path.home() / '.shellbridge.json'
 PROTOCOL_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
 
