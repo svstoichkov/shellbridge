@@ -112,6 +112,46 @@ static unsafe class InputSim
         return string.Join("+", parts.Select(p => p.Length == 1 ? p.ToUpperInvariant() : char.ToUpperInvariant(p[0]) + p[1..]));
     }
 
+    // ---------------------------------------------------------------- live control (the admin panel)
+
+    /// <summary>A move to a point, clamped to the desktop.</summary>
+    public static INPUT LiveMove(int x, int y)
+    {
+        var (vx, vy, vw, vh) = ScreenCapture.VirtualScreen();
+        return MoveTo(Math.Clamp(x, vx, vx + vw - 1), Math.Clamp(y, vy, vy + vh - 1));
+    }
+
+    /// <summary>A button going down or up; buttons are numbered as in browsers: 0 left, 1 middle, 2 right.</summary>
+    public static INPUT LiveButton(int button, bool up) => Mouse(button switch
+    {
+        1 => up ? 0x0040u : 0x0020u,
+        2 => up ? 0x0010u : 0x0008u,
+        _ => up ? 0x0004u : 0x0002u,
+    });
+
+    /// <summary>Wheel movement in Windows units (120 per notch; positive is away from the user, or right).</summary>
+    public static INPUT LiveWheel(int delta, bool horizontal)
+    {
+        var wheel = Mouse(horizontal ? MouseHWheel : MouseWheel);
+        wheel.mi.mouseData = unchecked((uint)delta);
+        return wheel;
+    }
+
+    /// <summary>A key by its scan code, so the PC's own keyboard layout decides what it types.</summary>
+    public static INPUT LiveKey(int scan, bool extended, bool up) =>
+        Key(0, (ushort)scan, KeyScanCode | (extended ? KeyExtended : 0) | (up ? KeyUp : 0));
+
+    /// <summary>Sends live control input; false when Windows blocked some of it (an elevated window, a secure desktop).</summary>
+    public static bool SendLive(List<INPUT> inputs)
+    {
+        if (inputs.Count == 0) return true;
+        var array = inputs.ToArray();
+        fixed (INPUT* p = array)
+        {
+            return SendInput((uint)array.Length, p, sizeof(INPUT)) == array.Length;
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     static void CheckPoint(int x, int y)

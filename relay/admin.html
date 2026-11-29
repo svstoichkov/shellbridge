@@ -74,6 +74,7 @@
   .badge.helper { background: var(--accent-soft); color: var(--accent); }
   .badge.busy { background: var(--warn-soft); color: var(--warn); }
   .badge.admin { background: var(--ok-soft); color: var(--ok); }
+  .badge.control { background: var(--bad-soft); color: var(--bad); font-weight: 600; }
 
   main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   #placeholder { margin: auto; color: var(--muted); text-align: center; padding: 24px; max-width: 420px; }
@@ -93,6 +94,11 @@
   .stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; display: grid; place-items: center; min-height: 160px; height: 52vh; }
   .stage canvas { max-width: 100%; max-height: 100%; display: block; }
   .stage:fullscreen { height: 100%; border-radius: 0; }
+  .stage:focus { outline: none; }
+  .stage.controlling { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .stage.controlling canvas { cursor: default; touch-action: none; }
+  .vhint { color: var(--muted); font-size: 12.5px; margin: -2px 0 8px; }
+  .vhint.other { color: var(--warn); }
   .overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; text-align: center; color: #eee; background: rgb(0 0 0 / 0.55); }
   .overlay p { margin: 0; max-width: 460px; }
   .codeform { display: grid; gap: 10px; justify-items: center; }
@@ -184,10 +190,12 @@
             <select id="monitor" aria-label="Screen" hidden></select>
             <span class="stats" id="stats"></span>
             <span class="grow"></span>
+            <button class="btn" id="control" type="button" disabled>Take control</button>
             <button class="btn" id="fullscreen" type="button">Full screen</button>
             <button class="btn" id="stop" type="button">Stop</button>
           </div>
-          <div class="stage" id="stage">
+          <p class="vhint" id="control-hint" hidden>Your mouse and keyboard now go to this PC while the view has focus (click it). In full screen, keys like Windows, Alt+Tab and Esc do too (hold Esc to leave full screen). Ctrl+Alt+Del cannot be sent.</p>
+          <div class="stage" id="stage" tabindex="0">
             <canvas id="canvas" width="16" height="9"></canvas>
             <div class="overlay" id="overlay" hidden>
               <p id="overlay-text"></p>
@@ -369,7 +377,8 @@ function sorted() {
 
 function badges(s) {
   const list = [];
-  if (s.video.state !== 'off') list.push(h('span', { class: 'badge live', text: 'Live' }));
+  if (s.video.controlled) list.push(h('span', { class: 'badge control', text: 'Controlled' }));
+  else if (s.video.state !== 'off') list.push(h('span', { class: 'badge live', text: 'Live' }));
   if (s.helper && s.state === 'connected') list.push(h('span', { class: 'badge helper', text: 'Helper connected' }));
   if (s.busyShells.length || s.screenBusy) list.push(h('span', { class: 'badge busy', text: s.busyShells.length ? `Running (${s.busyShells.join(', ')})` : 'Screen action' }));
   if (s.elevated) list.push(h('span', { class: 'badge admin', text: 'Administrator' }));
@@ -545,6 +554,7 @@ function renderEvent(ev) {
     case 'end':
       return h('article', { class: 'ev minor' }, head(ev, 'The helper ended the session'));
     case 'video':
+    case 'control':
     case 'agent':
       return h('article', { class: 'ev minor' }, head(ev, ev.text));
     default:
@@ -583,6 +593,7 @@ function startWatching(code) {
 }
 
 function stopWatching() {
+  setControl(false, true);
   if (state.watching) send({ t: 'unwatch' });
   state.watching = null;
   state.video = { ...state.video, state: 'off', stream: 0, error: null, blocked: false, needCode: false };
@@ -602,6 +613,8 @@ function onVideo(msg) {
   if (msg.preset) v.preset = msg.preset;
   if (msg.monitor !== undefined) v.monitor = msg.monitor;
   if (msg.monitors) v.monitors = msg.monitors;
+  v.control = msg.control || null;
+  if (control.on && (msg.state !== 'on' || v.control === 'other')) setControl(false, false); // ended, or another panel took over
   renderVideo();
 }
 
@@ -629,6 +642,10 @@ function renderVideo() {
     $('monitor').value = String(v.monitor);
   }
   if (v.state !== 'on') $('stats').textContent = '';
+  $('control').disabled = v.state !== 'on';
+  $('control-hint').hidden = !control.on && v.control !== 'other';
+  $('control-hint').classList.toggle('other', !control.on && v.control === 'other');
+  if (!control.on && v.control === 'other') $('control-hint').textContent = 'Another admin panel has control of this PC. Take control to take it over.';
 }
 
 function onFrame(buf) {
@@ -667,6 +684,142 @@ setInterval(() => {
   frames = 0;
   bytes = 0;
 }, 1000);
+
+// ---------------------------------------------------------------- live control
+
+// event.code -> [set 1 scan code, extended]. Scan codes, not characters, so the PC's own keyboard layout applies.
+const SCAN = {
+  Escape: [0x01], Digit1: [0x02], Digit2: [0x03], Digit3: [0x04], Digit4: [0x05], Digit5: [0x06], Digit6: [0x07], Digit7: [0x08],
+  Digit8: [0x09], Digit9: [0x0a], Digit0: [0x0b], Minus: [0x0c], Equal: [0x0d], Backspace: [0x0e], Tab: [0x0f],
+  KeyQ: [0x10], KeyW: [0x11], KeyE: [0x12], KeyR: [0x13], KeyT: [0x14], KeyY: [0x15], KeyU: [0x16], KeyI: [0x17], KeyO: [0x18],
+  KeyP: [0x19], BracketLeft: [0x1a], BracketRight: [0x1b], Enter: [0x1c], ControlLeft: [0x1d], KeyA: [0x1e], KeyS: [0x1f],
+  KeyD: [0x20], KeyF: [0x21], KeyG: [0x22], KeyH: [0x23], KeyJ: [0x24], KeyK: [0x25], KeyL: [0x26], Semicolon: [0x27],
+  Quote: [0x28], Backquote: [0x29], ShiftLeft: [0x2a], Backslash: [0x2b], KeyZ: [0x2c], KeyX: [0x2d], KeyC: [0x2e],
+  KeyV: [0x2f], KeyB: [0x30], KeyN: [0x31], KeyM: [0x32], Comma: [0x33], Period: [0x34], Slash: [0x35], ShiftRight: [0x36],
+  NumpadMultiply: [0x37], AltLeft: [0x38], Space: [0x39], CapsLock: [0x3a], F1: [0x3b], F2: [0x3c], F3: [0x3d], F4: [0x3e],
+  F5: [0x3f], F6: [0x40], F7: [0x41], F8: [0x42], F9: [0x43], F10: [0x44], NumLock: [0x45, 1], ScrollLock: [0x46],
+  Numpad7: [0x47], Numpad8: [0x48], Numpad9: [0x49], NumpadSubtract: [0x4a], Numpad4: [0x4b], Numpad5: [0x4c],
+  Numpad6: [0x4d], NumpadAdd: [0x4e], Numpad1: [0x4f], Numpad2: [0x50], Numpad3: [0x51], Numpad0: [0x52],
+  NumpadDecimal: [0x53], IntlBackslash: [0x56], F11: [0x57], F12: [0x58],
+  NumpadEnter: [0x1c, 1], ControlRight: [0x1d, 1], NumpadDivide: [0x35, 1], PrintScreen: [0x37, 1], AltRight: [0x38, 1],
+  Home: [0x47, 1], ArrowUp: [0x48, 1], PageUp: [0x49, 1], ArrowLeft: [0x4b, 1], ArrowRight: [0x4d, 1], End: [0x4f, 1],
+  ArrowDown: [0x50, 1], PageDown: [0x51, 1], Insert: [0x52, 1], Delete: [0x53, 1], MetaLeft: [0x5b, 1], MetaRight: [0x5c, 1],
+  ContextMenu: [0x5d, 1],
+};
+
+const control = { on: false, queue: [], move: null, keys: new Map(), buttons: new Set() };
+
+/** Turns control on or off; off releases every key and button still held, and tells the relay (unless it ended there). */
+function setControl(on, tell = true) {
+  if (on === control.on) return;
+  if (!on) {
+    releaseHeld();
+    flushControl();
+    if (tell && state.watching) send({ t: 'control', key: state.watching, end: true });
+  }
+  control.on = on;
+  control.queue = [];
+  control.move = null;
+  $('stage').classList.toggle('controlling', on);
+  $('control').textContent = on ? 'Release control' : 'Take control';
+  $('control').classList.toggle('primary', on);
+  if (on) $('stage').focus();
+  lockKeys();
+  renderVideo();
+}
+
+function point(ev) {
+  const r = canvas.getBoundingClientRect();
+  return { x: Math.min(Math.max((ev.clientX - r.left) / r.width, 0), 1), y: Math.min(Math.max((ev.clientY - r.top) / r.height, 0), 1) };
+}
+
+/** Queues an event after the last pointer position, so clicks land where the pointer is. */
+function push(e) {
+  if (control.move) {
+    control.queue.push(control.move);
+    control.move = null;
+  }
+  control.queue.push(e);
+}
+
+function releaseHeld() {
+  for (const [, k] of control.keys) push({ k: 'key', s: k[0], e: k[1] === 1, up: true });
+  for (const b of control.buttons) push({ k: 'up', b });
+  control.keys.clear();
+  control.buttons.clear();
+}
+
+/** Sends what is queued, at most every 16 ms; moves in between are merged into the last one. */
+function flushControl() {
+  if (control.move) {
+    control.queue.push(control.move);
+    control.move = null;
+  }
+  if (!control.queue.length || !state.watching) return;
+  send({ t: 'control', key: state.watching, events: control.queue.splice(0, 200) });
+}
+setInterval(() => control.on && flushControl(), 16);
+
+canvas.addEventListener('pointermove', (ev) => {
+  if (control.on) control.move = { k: 'move', ...point(ev) };
+});
+canvas.addEventListener('pointerdown', (ev) => {
+  if (!control.on || ev.button > 2) return;
+  ev.preventDefault();
+  $('stage').focus();
+  try {
+    canvas.setPointerCapture(ev.pointerId); // a drag that leaves the view still ends on the PC
+  } catch {
+    // a pointer the browser no longer tracks
+  }
+  control.move = { k: 'move', ...point(ev) };
+  control.buttons.add(ev.button);
+  push({ k: 'down', b: ev.button });
+});
+canvas.addEventListener('pointerup', (ev) => {
+  if (!control.on || ev.button > 2) return;
+  ev.preventDefault();
+  control.move = { k: 'move', ...point(ev) };
+  control.buttons.delete(ev.button);
+  push({ k: 'up', b: ev.button });
+});
+canvas.addEventListener('contextmenu', (ev) => control.on && ev.preventDefault());
+canvas.addEventListener('wheel', (ev) => {
+  if (!control.on) return;
+  ev.preventDefault();
+  const unit = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? 800 : 1.2; // lines, pages, pixels -> 120 per notch
+  if (ev.deltaY) push({ k: 'wheel', d: Math.round(-ev.deltaY * unit), h: false });
+  if (ev.deltaX) push({ k: 'wheel', d: Math.round(ev.deltaX * unit), h: true });
+}, { passive: false });
+
+function onKey(ev, up) {
+  if (!control.on) return;
+  const k = SCAN[ev.code];
+  if (!k) return;
+  ev.preventDefault();
+  if (up) control.keys.delete(ev.code);
+  else control.keys.set(ev.code, k);
+  push({ k: 'key', s: k[0], e: k[1] === 1, up });
+}
+$('stage').addEventListener('keydown', (ev) => onKey(ev, false));
+$('stage').addEventListener('keyup', (ev) => onKey(ev, true));
+// Keys held when focus leaves (Alt+Tab here, a click elsewhere) would stay down on the PC.
+$('stage').addEventListener('blur', () => control.on && releaseHeld());
+window.addEventListener('blur', () => control.on && releaseHeld());
+
+/** In full screen, Chrome and Edge can pass Windows, Alt+Tab and Esc to the page too. */
+function lockKeys() {
+  const kb = navigator.keyboard;
+  if (!kb || !kb.lock) return;
+  if (control.on && document.fullscreenElement) kb.lock().catch(() => {});
+  else kb.unlock();
+}
+document.addEventListener('fullscreenchange', () => {
+  lockKeys();
+  if (control.on && document.fullscreenElement) $('stage').focus();
+});
+
+$('control').addEventListener('click', () => setControl(!control.on));
 
 $('watch').addEventListener('click', () => (state.watching === state.selected ? stopWatching() : startWatching()));
 $('stop').addEventListener('click', stopWatching);

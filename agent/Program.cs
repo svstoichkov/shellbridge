@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.12.0";
+    public const string Version = "1.13.0";
 
     static int Main(string[] args)
     {
@@ -267,6 +267,9 @@ static class Session
     }
 }
 
+/// <summary>The screen area the live view shows, in physical virtual-desktop pixels.</summary>
+sealed record ScreenRegion(int X, int Y, int Width, int Height);
+
 /// <summary>What the live view sends: which monitor (-1: all), how wide, how often and at what JPEG quality.</summary>
 sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Quality);
 
@@ -317,6 +320,10 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     readonly SemaphoreSlim frameAck = new(0, 1);
     CancellationTokenSource? streamCts;
     StreamSettings streamSettings = new(0, 1280, 8, 55);
+    // Live control from the admin panel: positions arrive as fractions of the live view's frame, this region.
+    volatile ScreenRegion? streamRegion;
+    volatile bool controlling;
+    bool controlBlockedReported;
     // The routing id is random and never shown; the code is what the person reads out.
     string sid = Random(16);
     // With Start with Windows on, the PC's fixed code (and no idle end); otherwise a new one every session.
@@ -623,6 +630,9 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                         }
                         w.WriteEndArray();
                     });
+                    break;
+                case "control":
+                    Control(m); // in order, here: each batch is a few SendInput events
                     break;
                 case "stream_stop":
                     StopStream("Your helper stopped watching your screen");
@@ -936,12 +946,72 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         }
         if (c is null) return;
         c.Cancel();
+        streamRegion = null; // no live view, no control
+        var wasControlling = controlling;
+        controlling = false;
         if (activity is not null && !ended)
         {
+            if (wasControlling) Ui.Activity("Your helper released control of the mouse and keyboard", "");
             Ui.Activity(activity, "");
             Ui.Status(UiState.Ok, "Your helper is connected");
         }
     }
+
+    /// <summary>
+    /// Live control from the admin panel: a batch of mouse and keyboard events, sent at once. Only while the live
+    /// view runs (positions are fractions of its frame). Not listed one by one: the window says that the helper
+    /// has control, and when they release it.
+    /// </summary>
+    void Control(JsonElement m)
+    {
+        if (m.TryGetProperty("end", out var end) && end.ValueKind == JsonValueKind.True)
+        {
+            if (!controlling) return;
+            controlling = false;
+            Ui.Activity("Your helper released control of the mouse and keyboard", "");
+            Ui.Status(UiState.Ok, streamCts is not null ? "Your helper is watching your screen" : "Your helper is connected");
+            return;
+        }
+        var region = streamRegion;
+        if (region is null || !m.TryGetProperty("events", out var events) || events.ValueKind != JsonValueKind.Array) return;
+        if (!controlling)
+        {
+            controlling = true;
+            controlBlockedReported = false;
+            Ui.Activity("Your helper took control of the mouse and keyboard", "");
+            Ui.Status(UiState.Ok, "Your helper is controlling this PC");
+        }
+        var inputs = new List<Win32.INPUT>();
+        foreach (var e in events.EnumerateArray())
+        {
+            if (e.ValueKind != JsonValueKind.Object) continue;
+            var kind = e.TryGetProperty("k", out var k) ? k.GetString() : null;
+            switch (kind)
+            {
+                case "move" when Fraction(e, "x") is { } fx && Fraction(e, "y") is { } fy:
+                    inputs.Add(InputSim.LiveMove(region.X + (int)Math.Round(fx * (region.Width - 1)), region.Y + (int)Math.Round(fy * (region.Height - 1))));
+                    break;
+                case "down" or "up":
+                    inputs.Add(InputSim.LiveButton(Math.Clamp(Int(e, "b") ?? 0, 0, 2), kind == "up"));
+                    break;
+                case "wheel" when Int(e, "d") is int delta:
+                    inputs.Add(InputSim.LiveWheel(Math.Clamp(delta, -2400, 2400), e.TryGetProperty("h", out var h) && h.ValueKind == JsonValueKind.True));
+                    break;
+                case "key" when Int(e, "s") is int scan && scan is > 0 and < 0x80:
+                    inputs.Add(InputSim.LiveKey(scan, e.TryGetProperty("e", out var x) && x.ValueKind == JsonValueKind.True,
+                        e.TryGetProperty("up", out var up) && up.ValueKind == JsonValueKind.True));
+                    break;
+            }
+        }
+        if (!InputSim.SendLive(inputs) && !controlBlockedReported)
+        {
+            controlBlockedReported = true;
+            Ui.Activity("Windows blocked your helper's input (a window running as administrator, or a secure screen)", "blocked");
+        }
+    }
+
+    static double? Fraction(JsonElement m, string name) =>
+        m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && double.IsFinite(d) ? Math.Clamp(d, 0, 1) : null;
 
     void ReleaseAck()
     {
@@ -976,7 +1046,8 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                 int w, h;
                 try
                 {
-                    (w, h) = ScreenCapture.CaptureFrame(settings.Monitor, settings.MaxWidth, ref current);
+                    (w, h) = ScreenCapture.CaptureFrame(settings.Monitor, settings.MaxWidth, ref current, out var region);
+                    streamRegion = new ScreenRegion(region.X, region.Y, region.Width, region.Height);
                 }
                 catch (Exception e)
                 {

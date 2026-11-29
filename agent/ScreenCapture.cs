@@ -69,10 +69,10 @@ static unsafe class ScreenCapture
     /// as top-down BGRA in <paramref name="buffer"/> (grown as needed). Without CAPTUREBLT: on a composited
     /// desktop it adds nothing here and makes the cursor flicker when captured several times a second.
     /// </summary>
-    public static (int Width, int Height) CaptureFrame(int monitor, int maxWidth, ref byte[] buffer)
+    public static (int Width, int Height) CaptureFrame(int monitor, int maxWidth, ref byte[] buffer, out (int X, int Y, int Width, int Height) region)
     {
         Desktop.EnsureInteractive();
-        var (x, y, w, h) = Region(new CaptureRequest(monitor, null, null, null, null, maxWidth), Monitors());
+        var (x, y, w, h) = region = Region(new CaptureRequest(monitor, null, null, null, null, maxWidth), Monitors());
         var target = buffer;
         var size = Grab(x, y, w, h, maxWidth, SrcCopy, (bits, iw, ih, _) =>
         {

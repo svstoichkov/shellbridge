@@ -268,7 +268,7 @@ function newRecord(sid, secretValue, info, ip, connectedAt) {
     knownCode: null,
     operatorAt: null,
     events: [],
-    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, lastFrame: null },
+    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, lastFrame: null, controller: null },
   };
 }
 
@@ -307,7 +307,7 @@ function summary(rec) {
     operatorAt: rec.operatorAt,
     busyShells: s ? [...s.busyShells] : [],
     screenBusy: Boolean(s && s.uiBusy),
-    video: { state: v.state, viewers: v.viewers.size, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked) },
+    video: { state: v.state, viewers: v.viewers.size, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked), controlled: Boolean(v.controller) },
   };
 }
 
@@ -418,6 +418,7 @@ function recordGone(rec, how) {
   rec.lastSeen = rec.endedAt;
   const v = rec.video;
   const wasOn = v.state !== 'off';
+  if (v.controller) endControl(rec, false);
   v.state = 'off';
   v.stream = 0;
   v.lastFrame = null;
@@ -438,11 +439,13 @@ function recordGone(rec, how) {
 
 // ---------------------------------------------------------------- admin panel: live view
 
-/** Tells the panels watching a session where its live view stands. */
+/** Tells the panels watching a session where its live view stands, and which of them has control. */
 function videoState(rec) {
   const v = rec.video;
-  const msg = JSON.stringify({ t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked) });
-  for (const a of v.viewers) if (a.readyState === a.OPEN) a.send(msg);
+  const base = { t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked) };
+  for (const a of v.viewers) {
+    if (a.readyState === a.OPEN) a.send(JSON.stringify({ ...base, control: v.controller === a ? 'mine' : v.controller ? 'other' : null }));
+  }
   adminChanged(rec);
 }
 
@@ -483,6 +486,7 @@ async function startStream(rec) {
 function stopStream(rec) {
   const v = rec.video;
   if (v.state === 'off') return;
+  if (v.controller) endControl(rec, false); // the agent ends control with the stream itself
   v.state = 'off';
   v.stream = 0;
   v.lastFrame = null;
@@ -554,9 +558,64 @@ function unwatch(a) {
   const rec = a.watching && records.get(a.watching);
   a.watching = null;
   if (!rec) return;
+  if (rec.video.controller === a) endControl(rec, true);
   rec.video.viewers.delete(a);
   if (rec.video.viewers.size === 0) stopStream(rec);
   else adminChanged(rec);
+}
+
+// ---------------------------------------------------------------- admin panel: live control
+
+const MAX_CONTROL_EVENTS = 200; // per message from a panel
+
+/** Validates a panel's batch of control events: only known kinds and fields, numbers in range. */
+function cleanControl(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const e of list.slice(0, MAX_CONTROL_EVENTS)) {
+    if (!e || typeof e !== 'object') continue;
+    const n = (v, lo, hi) => (Number.isFinite(v) ? Math.min(Math.max(v, lo), hi) : null);
+    if (e.k === 'move' && n(e.x, 0, 1) !== null && n(e.y, 0, 1) !== null) out.push({ k: 'move', x: n(e.x, 0, 1), y: n(e.y, 0, 1) });
+    else if ((e.k === 'down' || e.k === 'up') && [0, 1, 2].includes(e.b)) out.push({ k: e.k, b: e.b });
+    else if (e.k === 'wheel' && Number.isInteger(e.d)) out.push({ k: 'wheel', d: n(e.d, -2400, 2400), h: e.h === true });
+    else if (e.k === 'key' && Number.isInteger(e.s) && e.s > 0 && e.s < 0x80) out.push({ k: 'key', s: e.s, e: e.e === true, up: e.up === true });
+  }
+  return out;
+}
+
+/**
+ * Mouse and keyboard from a panel that watches the session: forwarded to the agent with the code it accepted,
+ * like the live view. One panel controls at a time: taking control takes it from another.
+ */
+function control(a, msg) {
+  const rec = records.get(String(msg.key || ''));
+  if (!rec || a.watching !== rec.key || !rec.session || !rec.knownCode || rec.video.state !== 'on') return;
+  const v = rec.video;
+  if (msg.end === true) {
+    if (v.controller === a) endControl(rec, true);
+    return;
+  }
+  const events = cleanControl(msg.events);
+  if (!events.length) return;
+  if (v.controller !== a) {
+    const taken = Boolean(v.controller);
+    v.controller = a;
+    log(taken ? 'control taken over' : 'control started', label(rec.session), a.ip);
+    addEvent(rec, { kind: 'control', text: `Took control of the mouse and keyboard (admin panel, ${a.ip})` });
+    videoState(rec);
+  }
+  send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events });
+}
+
+/** Control ends: the agent is told (when it still streams) and every panel watching learns it. */
+function endControl(rec, tellAgent) {
+  const v = rec.video;
+  if (!v.controller) return;
+  v.controller = null;
+  if (tellAgent && rec.session && rec.knownCode) send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, end: true });
+  if (rec.session) log('control ended', label(rec.session));
+  addEvent(rec, { kind: 'control', text: 'Released control of the mouse and keyboard' });
+  videoState(rec);
 }
 
 // ---------------------------------------------------------------- agents
@@ -1372,6 +1431,8 @@ adminWss.on('connection', (a, req) => {
       watch(a, msg).catch((e) => log('live view error', e.message));
     } else if (msg.t === 'unwatch') {
       unwatch(a);
+    } else if (msg.t === 'control') {
+      control(a, msg);
     }
   });
   a.on('close', () => unwatch(a));
