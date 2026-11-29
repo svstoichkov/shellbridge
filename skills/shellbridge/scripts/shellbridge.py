@@ -56,7 +56,7 @@ from datetime import datetime
 from pathlib import Path
 
 # The relay accepts only an operator CLI of exactly its own version.
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 CONFIG_FILE = Path.home() / '.shellbridge.json'
 # Screenshots of someone else's screen: kept per user, never in a shared temp folder, and not for long.
 STATE_DIR = (Path(os.environ['LOCALAPPDATA']) if os.name == 'nt' and os.environ.get('LOCALAPPDATA')

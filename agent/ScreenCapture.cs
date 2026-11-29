@@ -184,9 +184,11 @@ static unsafe class Desktop
             return false;
         try
         {
-            // WTSINFOEXW: Level (uint), then WTSINFOEX_LEVEL1_W: SessionId, SessionState, SessionFlags (int).
-            if (bytes < 16 || Marshal.ReadInt32(buffer, 0) != 1) return false;
-            return Marshal.ReadInt32(buffer, 12) == 0; // WTS_SESSIONSTATE_LOCK
+            // WTSINFOEXW: Level (uint), then the WTSINFOEX_LEVEL_W union, 8-byte aligned because
+            // WTSINFOEX_LEVEL1_W holds LARGE_INTEGERs: SessionId at 8, SessionState at 12 (0 = WTSActive,
+            // which is not "locked"), SessionFlags at 16.
+            if (bytes < 20 || Marshal.ReadInt32(buffer, 0) != 1) return false;
+            return Marshal.ReadInt32(buffer, 16) == 0; // WTS_SESSIONSTATE_LOCK
         }
         finally
         {
