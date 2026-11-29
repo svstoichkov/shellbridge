@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.17.0";
+    public const string Version = "1.18.0";
 
     static int Main(string[] args)
     {
@@ -363,7 +363,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     readonly SemaphoreSlim frameAck = new(0, 1);
     CancellationTokenSource? streamCts;
     LiveStream? liveStream;
-    StreamSettings streamSettings = new(0, 1280, 8, 55, false, 1_500_000);
+    StreamSettings streamSettings = new(0, 1280, 20, 1_500_000, false, 1_500_000);
     // Live control from the admin panel: positions arrive as fractions of the live view's frame, this region.
     volatile ScreenRegion? streamRegion;
     volatile bool controlling;
@@ -655,13 +655,14 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     _ = Task.Run(() => Input(id, action));
                     break;
                 case "stream_start":
+                    var startBitrate = Math.Clamp(Int(m, "bitrate") ?? 1_500_000, LiveStream.MinBitrate, 20_000_000);
                     StartStream(new StreamSettings(
                         Math.Clamp(Int(m, "monitor") ?? 0, -1, 15),
                         Math.Clamp(Int(m, "maxWidth") ?? 1280, 320, ScreenCapture.MaxImageWidth),
-                        Math.Clamp(Int(m, "fps") ?? 8, 1, 60),
-                        Math.Clamp(Int(m, "quality") ?? 55, 10, 95),
-                        m.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "h264",
-                        Math.Clamp(Int(m, "bitrate") ?? 1_500_000, 100_000, 20_000_000)));
+                        Math.Clamp(Int(m, "fps") ?? 20, 1, 60),
+                        startBitrate,
+                        m.TryGetProperty("auto", out var auto) && auto.ValueKind == JsonValueKind.True,
+                        Math.Clamp(Int(m, "maxBitrate") ?? startBitrate, startBitrate, 20_000_000)));
                     var monitors = ScreenCapture.Monitors();
                     await TrySend(w =>
                     {
@@ -684,6 +685,9 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     break;
                 case "stream_refresh":
                     liveStream?.Refresh(); // a viewer joined or fell behind: the next frame gives the whole picture
+                    break;
+                case "stream_rate":
+                    liveStream?.SetRate(Math.Clamp(Int(m, "bitrate") ?? 0, 0, 20_000_000)); // Auto: what the viewers can take
                     break;
                 case "stream_stop":
                     StopStream("Your helper stopped watching your screen");
@@ -982,8 +986,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             var token = streamCts.Token;
             Ui.Activity("Your helper is watching your screen live", "");
             Ui.Status(UiState.Ok, "Your helper is watching your screen");
-            var stream = liveStream = new LiveStream(() => streamSettings, SendFrame, WaitForAck, StreamBlocked,
-                r => streamRegion = r, text => Ui.Activity(text, ""));
+            var stream = liveStream = new LiveStream(() => streamSettings, SendFrame, WaitForAck, StreamBlocked, r => streamRegion = r);
             new Thread(() => RunStream(stream, token)) { IsBackground = true, Name = "live view" }.Start();
         }
     }

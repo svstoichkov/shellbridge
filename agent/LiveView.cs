@@ -4,63 +4,64 @@ using System.Diagnostics;
 namespace Shellbridge;
 
 /// <summary>
-/// What the live view sends: which monitor (-1: all), how wide, at most how many frames a second, and how:
-/// JPEG tiles of what changed (at Quality), or H.264 video (at Bitrate bits a second).
+/// What the live view sends: which monitor (-1: all), how wide, at most how many frames a second, and the H.264
+/// bitrate. With <see cref="Auto"/> the bitrate follows the connection between <see cref="LiveStream.MinBitrate"/>
+/// and <see cref="MaxBitrate"/>, starting at <see cref="Bitrate"/>, and the width steps down when it is low.
 /// </summary>
-sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Quality, bool Video, int Bitrate);
+sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Bitrate, bool Auto, int MaxBitrate);
 
 /// <summary>
 /// The live view's frames, on a thread of their own. Captures a monitor with Desktop Duplication (GDI for all
-/// monitors at once, or when duplication is not available), and sends what changed, one binary message at a
-/// time, each only after the relay acknowledged the last:
-/// <list type="bullet">
-/// <item>Tiles (type 1): JPEGs of the 64-pixel tiles that changed, merged into rectangles; the whole frame when
-/// most of it changed, when asked to (<see cref="Refresh"/>) or when the settings or size change. Once the
-/// screen has been still for a moment, the tiles that changed are sent again at a higher quality.</item>
-/// <item>Video (type 2): H.264 from <see cref="H264Encoder"/>; a keyframe when asked to or when the settings or
-/// size change. After a change the same frame is encoded for another second, so the picture sharpens. Without
-/// an encoder (Windows N, a failure) the stream carries on as tiles.</item>
-/// </list>
-/// A message is [type, flags, width (u16), height (u16)] then, for tiles, [count (u16)] and per tile
-/// [x, y, width, height (u16 each), length (u32), JPEG], or for video the Annex B data; numbers little-endian.
-/// Flags: 1 = the message alone gives the whole picture (a whole frame, a keyframe), 2 = captured by Desktop Duplication.
+/// monitors at once, or when duplication is not available) and sends it as H.264 from <see cref="H264Encoder"/>,
+/// one binary message at a time, each only after the relay acknowledged the last. A keyframe when asked to
+/// (<see cref="Refresh"/>) or when the settings or size change; after a change of more than a few tiles the same
+/// frame is encoded for another second, so the picture sharpens. Without an encoder (Windows N, an error) the
+/// live view says why and sends nothing.
+/// <para>
+/// Auto: the bitrate is the lowest of the cap, the PC's upload and the viewers' download. Upload: per second,
+/// the time frames spent waiting for the relay's acknowledgement beyond the shortest wait (the round trip) is
+/// time the link was busy; mostly busy means full, so the bitrate drops to 85% of what got through, and mostly
+/// idle while the bitrate was used means room, so it rises by 10% a second. Download: the relay's estimate from
+/// its viewers' receipts (<see cref="SetRate"/>). The encoder takes a new bitrate as it runs; the width steps down
+/// to 1280 or 960 pixels when the bitrate is low, and back up only when there is clearly room (a new encoder, so a keyframe).
+/// </para>
+/// A message is [type 2, flags, width (u16), height (u16), bitrate in kbit/s (u16)] then the Annex B data; numbers
+/// little-endian. Flags: 1 = a keyframe (the message alone gives the whole picture), 2 = Desktop Duplication.
 /// </summary>
 sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func<CancellationToken, bool> waitAck,
-    Action<string?> blocked, Action<ScreenRegion> region, Action<string> note)
+    Action<string?> blocked, Action<ScreenRegion> region)
 {
-    public const byte TilesType = 1, VideoType = 2;
+    public const byte VideoType = 2;
     public const byte FullFlag = 1, DuplicationFlag = 2;
+    public const int MinBitrate = 250_000;
     const int Tile = 64;
-    const int SettleMs = 400; // still for this long: send the changed tiles again, sharper
-    const int RefineQuality = 90;
-    const int MaxRects = 16; // more separate changes than this are sent as their bounding rectangle
-    const int SmallChange = 4; // video: a change of at most this many tiles (a caret, a clock) is not sharpened
+    const int SmallChange = 4; // a change of at most this many tiles (a caret, a clock) is not sharpened
 
     volatile bool refresh;
+    volatile int relayRate; // the relay's estimate for its viewers, bits a second (0: none yet)
 
     /// <summary>The next message must give the whole picture (a viewer joined, or fell behind).</summary>
     public void Refresh() => refresh = true;
 
-    readonly record struct Rect(int X, int Y, int Width, int Height);
+    /// <summary>The relay's estimate of what its viewers can take (Auto).</summary>
+    public void SetRate(int bitsPerSecond) => relayRate = bitsPerSecond;
 
     public void Run(CancellationToken token)
     {
         Com.InitializeThread();
         DesktopDuplication? duplication = null;
-        var duplicationMonitor = int.MinValue;
+        var duplicationKey = (Monitor: int.MinValue, Width: 0);
         var duplicationFailed = false;
         H264Encoder? encoder = null;
-        var videoFailed = false;
+        StreamSettings? failedFor = null;
         byte[] frame = [], sentFrame = [];
         int fw = 0, fh = 0, sw = 0, sh = 0;
         StreamSettings? sent = null;
-        var sentVideo = false;
-        bool[] dirty = [], refine = [];
-        var refinePending = false;
-        long lastChange = 0;
+        bool[] dirty = [];
         var repeats = 0;
         string? blockedMessage = null;
         var clock = Stopwatch.StartNew();
+        var rate = new AutoRate(clock);
         try
         {
             while (!token.IsCancellationRequested)
@@ -68,6 +69,20 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
                 var s = settings();
                 var started = clock.ElapsedMilliseconds;
                 var interval = Math.Max(1, 1000 / s.Fps);
+                if (s != rate.Settings) rate.Reset(s);
+                var width = s.Auto ? rate.Width(s.MaxWidth, relayRate) : s.MaxWidth;
+                var bitrate = s.Auto ? rate.Bitrate(relayRate) : s.Bitrate;
+
+                if (failedFor is not null)
+                {
+                    if (s == failedFor)
+                    {
+                        token.WaitHandle.WaitOne(1000);
+                        continue;
+                    }
+                    failedFor = null; // new settings: try again
+                    blocked(null);
+                }
 
                 // ---- capture
                 var captured = false;
@@ -75,12 +90,12 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
                 try
                 {
                     Desktop.EnsureInteractive();
-                    if (s.Monitor != duplicationMonitor)
+                    if ((s.Monitor, width) != duplicationKey)
                     {
                         duplication?.Dispose();
                         duplication = null;
-                        duplicationFailed = false;
-                        duplicationMonitor = s.Monitor;
+                        if (s.Monitor != duplicationKey.Monitor) duplicationFailed = false;
+                        duplicationKey = (s.Monitor, width);
                     }
                     if (duplication is null && !duplicationFailed && s.Monitor >= 0)
                     {
@@ -103,7 +118,8 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
                         viaDuplication = true;
                         try
                         {
-                            captured = duplication.Next(interval, s.MaxWidth, ref frame, out var w, out var h);
+                            // Waits for a change, at most a frame interval; a new duplication hands over the screen at once.
+                            captured = duplication.Next(interval, width, ref frame, out var w, out var h);
                             if (captured) (fw, fh) = (w, h);
                         }
                         catch (DuplicationLostException)
@@ -123,7 +139,7 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
                     }
                     else
                     {
-                        (fw, fh) = ScreenCapture.CaptureFrame(s.Monitor, s.MaxWidth, ref frame, out var r);
+                        (fw, fh) = ScreenCapture.CaptureFrame(s.Monitor, width, ref frame, out var r);
                         region(new ScreenRegion(r.X, r.Y, r.Width, r.Height));
                         captured = true;
                     }
@@ -149,103 +165,67 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
                 }
                 if (fw == 0) continue; // nothing captured yet
 
-                var flags = viaDuplication ? DuplicationFlag : (byte)0;
-                var whole = refresh || sent != s || fw != sw || fh != sh || sentVideo != (s.Video && !videoFailed);
-
-                // ---- video
-                if (s.Video && !videoFailed)
+                // ---- encode
+                int ew = fw & ~1, eh = fh & ~1;
+                var whole = refresh || sent != s || fw != sw || fh != sh; // new settings come with a new stream: a keyframe
+                byte[]? data = null;
+                var key = false;
+                try
                 {
-                    int ew = fw & ~1, eh = fh & ~1;
-                    byte[]? data = null;
-                    var key = false;
-                    try
-                    {
-                        var fresh = false;
-                        if (encoder is null || encoder.Width != ew || encoder.Height != eh || encoder.Fps != s.Fps || encoder.Bitrate != s.Bitrate)
-                        {
-                            encoder?.Dispose();
-                            encoder = null;
-                            encoder = H264Encoder.Create(ew, eh, s.Fps, s.Bitrate);
-                            (fresh, whole) = (true, true);
-                        }
-                        var changedTiles = whole || !captured ? 0 : CountChanged(frame, sentFrame, fw, fh, sw, sh, ref dirty);
-                        if (whole || changedTiles > 0)
-                        {
-                            refresh = false;
-                            if (whole && !fresh && !encoder.ForceKeyFrame())
-                            {
-                                encoder.Dispose();
-                                encoder = null;
-                                encoder = H264Encoder.Create(ew, eh, s.Fps, s.Bitrate); // a new encoder starts with a keyframe
-                            }
-                            data = encoder.Encode(frame, fw * 4, out key);
-                            if (whole && !key) refresh = true; // no keyframe yet: ask again next round
-                            Copy(frame, ref sentFrame, fw, fh);
-                            (sw, sh, sent, sentVideo) = (fw, fh, s, true);
-                            repeats = whole || changedTiles > SmallChange ? s.Fps : 0; // a second more of the same frame sharpens it
-                        }
-                        else if (repeats > 0)
-                        {
-                            repeats--;
-                            data = encoder.Encode(sentFrame, sw * 4, out key);
-                        }
-                    }
-                    catch (Exception e) when (e is not OperationCanceledException)
+                    var fresh = false;
+                    if (encoder is null || encoder.Width != ew || encoder.Height != eh || encoder.Fps != s.Fps)
                     {
                         encoder?.Dispose();
                         encoder = null;
-                        videoFailed = true;
-                        note("Video is not available on this PC (" + e.Message + "), so the live view sends images");
-                        continue;
+                        encoder = H264Encoder.Create(ew, eh, s.Fps, bitrate);
+                        (fresh, whole) = (true, true);
                     }
-                    if (data is not null) Send(VideoMessage((byte)(flags | (key ? FullFlag : 0)), ew, eh, data), token);
-                }
-                // ---- tiles
-                else
-                {
-                    if (encoder is not null)
+                    else if (Math.Abs(bitrate - encoder.Bitrate) > encoder.Bitrate / 10 && !encoder.SetBitrate(bitrate)
+                        && Math.Abs(bitrate - encoder.Bitrate) > encoder.Bitrate / 4)
                     {
+                        // This encoder cannot change its bitrate as it runs: a new one (with a keyframe).
                         encoder.Dispose();
                         encoder = null;
+                        encoder = H264Encoder.Create(ew, eh, s.Fps, bitrate);
+                        (fresh, whole) = (true, true);
                     }
-                    int tx = (fw + Tile - 1) / Tile, ty = (fh + Tile - 1) / Tile;
-                    if (dirty.Length != tx * ty) dirty = new bool[tx * ty];
-                    if (whole)
+                    var changedTiles = whole || !captured ? 0 : CountChanged(frame, sentFrame, fw, fh, sw, sh, ref dirty);
+                    if (whole || changedTiles > 0)
                     {
                         refresh = false;
-                        Send(TilesMessage((byte)(flags | FullFlag), frame, fw, fh, [new Rect(0, 0, fw, fh)], s.Quality), token);
-                        Copy(frame, ref sentFrame, fw, fh);
-                        (sw, sh, sent, sentVideo) = (fw, fh, s, false);
-                        refine = new bool[tx * ty];
-                        if (s.Quality < RefineQuality - 5)
+                        if (whole && !fresh && !encoder.ForceKeyFrame())
                         {
-                            Array.Fill(refine, true);
-                            refinePending = true;
+                            encoder.Dispose();
+                            encoder = null;
+                            encoder = H264Encoder.Create(ew, eh, s.Fps, bitrate); // a new encoder starts with a keyframe
                         }
-                        lastChange = clock.ElapsedMilliseconds;
-                    }
-                    else if (captured && DirtyTiles(frame, sentFrame, fw, fh, dirty) is var count and > 0)
-                    {
-                        var rects = Rects(dirty, tx, ty, fw, fh);
-                        var full = count * Tile * Tile >= fw * fh * 6 / 10;
-                        if (full) rects = [new Rect(0, 0, fw, fh)];
-                        Send(TilesMessage((byte)(flags | (full ? FullFlag : 0)), frame, fw, fh, rects, s.Quality), token);
+                        data = encoder.Encode(frame, fw * 4, out key);
+                        if (whole && !key) refresh = true; // no keyframe yet: ask again next round
                         Copy(frame, ref sentFrame, fw, fh);
-                        if (s.Quality < RefineQuality - 5)
-                        {
-                            for (var i = 0; i < dirty.Length; i++) refine[i] |= dirty[i];
-                            refinePending = true;
-                        }
-                        lastChange = clock.ElapsedMilliseconds;
+                        (sw, sh, sent) = (fw, fh, s);
+                        repeats = whole || changedTiles > SmallChange ? s.Fps : 0; // a second more of the same frame sharpens it
                     }
-                    else if (refinePending && clock.ElapsedMilliseconds - lastChange >= SettleMs)
+                    else if (repeats > 0)
                     {
-                        refinePending = false;
-                        var rects = Rects(refine, tx, ty, sw, sh);
-                        Array.Clear(refine);
-                        var all = rects.Count == 1 && rects[0] == new Rect(0, 0, sw, sh);
-                        if (rects.Count > 0) Send(TilesMessage((byte)(flags | (all ? FullFlag : 0)), sentFrame, sw, sh, rects, RefineQuality), token);
+                        repeats--;
+                        data = encoder.Encode(sentFrame, sw * 4, out key);
                     }
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    encoder?.Dispose();
+                    encoder = null;
+                    failedFor = s;
+                    blocked("This PC cannot encode the live view's video (H.264): " + e.Message);
+                    continue;
+                }
+                if (data is not null)
+                {
+                    var message = VideoMessage((byte)((viaDuplication ? DuplicationFlag : 0) | (key ? FullFlag : 0)), ew, eh, encoder!.Bitrate, data);
+                    var t0 = clock.ElapsedMilliseconds;
+                    send(message);
+                    waitAck(token); // carries on without it after 10 s
+                    rate.Sent(message.Length, clock.ElapsedMilliseconds - t0, encoder.Bitrate);
                 }
 
                 // ---- at most Fps frames a second (Desktop Duplication already waited for a change)
@@ -260,32 +240,104 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
         }
     }
 
-    void Send(byte[] message, CancellationToken token)
+    /// <summary>
+    /// The Auto bitrate and width (see the class): the PC's upload measured from the relay's acknowledgements,
+    /// capped by the relay's estimate for its viewers and by the settings' maximum.
+    /// </summary>
+    sealed class AutoRate(Stopwatch clock)
     {
-        send(message);
-        waitAck(token); // carries on without it after 10 s
+        public StreamSettings? Settings { get; private set; }
+        double uplink;
+        long windowStart, busy, bytes, lastDown;
+        long minWait = long.MaxValue, minWaitAt;
+        int width;
+        long lowSince = -1, highSince = -1;
+
+        public void Reset(StreamSettings s)
+        {
+            var fresh = Settings is null || Settings.Auto != s.Auto || Settings.MaxBitrate != s.MaxBitrate || Settings.MaxWidth != s.MaxWidth;
+            Settings = s;
+            if (!fresh) return;
+            uplink = s.Bitrate;
+            width = 0;
+            (windowStart, busy, bytes, lowSince, highSince) = (0, 0, 0, -1, -1);
+        }
+
+        public int Bitrate(int relay)
+        {
+            var b = Math.Min(uplink, Settings!.MaxBitrate);
+            if (relay > 0) b = Math.Min(b, relay);
+            return (int)Math.Max(MinBitrate, b);
+        }
+
+        /// <summary>
+        /// The width for this bitrate: 960 under 0.7 Mbit/s, 1280 under 1.8, else the maximum; down after 2 s below,
+        /// up after 8 s at 1.5 times the step, so a bitrate that wavers around a step does not keep changing the size.
+        /// </summary>
+        public int Width(int max, int relay)
+        {
+            var b = Bitrate(relay);
+            var want = Math.Min(max, b < 700_000 ? 960 : b < 1_800_000 ? 1280 : max);
+            if (width == 0) width = want;
+            var now = clock.ElapsedMilliseconds;
+            if (want < width)
+            {
+                if (lowSince < 0) lowSince = now;
+                if (now - lowSince >= 2000) width = want;
+            }
+            else
+            {
+                lowSince = -1;
+            }
+            if (want > width && b > (width < 1280 ? 700_000 : 1_800_000) * 1.5)
+            {
+                if (highSince < 0) highSince = now;
+                if (now - highSince >= 8000) width = want;
+            }
+            else
+            {
+                highSince = -1;
+            }
+            return width;
+        }
+
+        /// <summary>A message went out: its size, how long the relay took to acknowledge it, the bitrate it was encoded at.</summary>
+        public void Sent(int size, long waited, int bitrate)
+        {
+            var now = clock.ElapsedMilliseconds;
+            if (waited < minWait || now - minWaitAt > 10_000)
+            {
+                minWait = waited; // about the round trip: the shortest wait lately
+                minWaitAt = now;
+            }
+            if (windowStart == 0) windowStart = now;
+            busy += Math.Max(0, waited - minWait);
+            bytes += size;
+            var span = now - windowStart;
+            if (span < 1000) return;
+            var max = Settings!.MaxBitrate;
+            if (busy > span * 6 / 10)
+            {
+                // Mostly waiting: the upload is full. Below what got through, so the queue drains.
+                var through = bytes * 8.0 * 1000 / busy;
+                uplink = Math.Clamp(Math.Min(uplink, through * 0.85), MinBitrate, max);
+                lastDown = now;
+            }
+            else if (busy < span * 3 / 10 && bytes * 8.0 * 1000 / span > bitrate * 0.5 && now - lastDown > 3000)
+            {
+                uplink = Math.Min(max, Math.Max(uplink, bitrate) * 1.1); // room, and the bitrate was used: a little more
+            }
+            (windowStart, busy, bytes) = (now, 0, 0);
+        }
     }
 
     /// <summary>How many tiles changed since the last frame sent (all of them when the size changed).</summary>
     static int CountChanged(byte[] a, byte[] b, int w, int h, int bw, int bh, ref bool[] dirty)
     {
-        int tiles = ((w + Tile - 1) / Tile) * ((h + Tile - 1) / Tile);
-        if (w != bw || h != bh) return tiles;
-        if (dirty.Length != tiles) dirty = new bool[tiles];
-        return DirtyTiles(a, b, w, h, dirty);
-    }
-
-    static void Copy(byte[] from, ref byte[] to, int w, int h)
-    {
-        var length = w * h * 4;
-        if (to.Length < length) to = new byte[length];
-        from.AsSpan(0, length).CopyTo(to);
-    }
-
-    /// <summary>Marks the tiles in which <paramref name="a"/> and <paramref name="b"/> differ; returns how many.</summary>
-    static int DirtyTiles(byte[] a, byte[] b, int w, int h, bool[] dirty)
-    {
-        int tx = (w + Tile - 1) / Tile, ty = (h + Tile - 1) / Tile, count = 0;
+        int tx = (w + Tile - 1) / Tile, ty = (h + Tile - 1) / Tile;
+        if (w != bw || h != bh) return tx * ty;
+        if (dirty.Length != tx * ty) dirty = new bool[tx * ty];
+        var count = 0;
         for (var j = 0; j < ty; j++)
         {
             int y0 = j * Tile, y1 = Math.Min(h, y0 + Tile);
@@ -305,83 +357,22 @@ sealed class LiveStream(Func<StreamSettings> settings, Action<byte[]> send, Func
         return count;
     }
 
-    /// <summary>The marked tiles as rectangles: runs along each row of tiles, joined with the same run in the next row.</summary>
-    static List<Rect> Rects(bool[] mask, int tx, int ty, int w, int h)
+    static void Copy(byte[] from, ref byte[] to, int w, int h)
     {
-        var rects = new List<Rect>();
-        var open = new List<(int X0, int X1, int Y0)>();
-        for (var j = 0; j <= ty; j++)
-        {
-            var next = new List<(int X0, int X1, int Y0)>();
-            for (var i = 0; j < ty && i < tx;)
-            {
-                if (!mask[j * tx + i])
-                {
-                    i++;
-                    continue;
-                }
-                var start = i;
-                while (i < tx && mask[j * tx + i]) i++;
-                var k = open.FindIndex(o => o.X0 == start && o.X1 == i);
-                if (k >= 0)
-                {
-                    next.Add(open[k]);
-                    open.RemoveAt(k);
-                }
-                else
-                {
-                    next.Add((start, i, j));
-                }
-            }
-            foreach (var o in open)
-            {
-                int x = o.X0 * Tile, y = o.Y0 * Tile;
-                rects.Add(new Rect(x, y, Math.Min(w, o.X1 * Tile) - x, Math.Min(h, j * Tile) - y));
-            }
-            open = next;
-        }
-        if (rects.Count > MaxRects)
-        {
-            int x0 = rects.Min(r => r.X), y0 = rects.Min(r => r.Y);
-            int x1 = rects.Max(r => r.X + r.Width), y1 = rects.Max(r => r.Y + r.Height);
-            rects = [new Rect(x0, y0, x1 - x0, y1 - y0)];
-        }
-        return rects;
+        var length = w * h * 4;
+        if (to.Length < length) to = new byte[length];
+        from.AsSpan(0, length).CopyTo(to);
     }
 
-    static byte[] TilesMessage(byte flags, byte[] image, int w, int h, List<Rect> rects, int quality)
+    static byte[] VideoMessage(byte flags, int w, int h, int bitrate, byte[] data)
     {
-        var jpegs = rects.Select(r => Jpeg.EncodeBgra(image, w * 4, r.X, r.Y, r.Width, r.Height, quality)).ToList();
-        var message = new byte[8 + jpegs.Sum(j => 12 + j.Length)];
-        var span = message.AsSpan();
-        span[0] = TilesType;
-        span[1] = flags;
-        BinaryPrimitives.WriteUInt16LittleEndian(span[2..], (ushort)w);
-        BinaryPrimitives.WriteUInt16LittleEndian(span[4..], (ushort)h);
-        BinaryPrimitives.WriteUInt16LittleEndian(span[6..], (ushort)rects.Count);
-        var o = 8;
-        for (var i = 0; i < rects.Count; i++)
-        {
-            var r = rects[i];
-            BinaryPrimitives.WriteUInt16LittleEndian(span[o..], (ushort)r.X);
-            BinaryPrimitives.WriteUInt16LittleEndian(span[(o + 2)..], (ushort)r.Y);
-            BinaryPrimitives.WriteUInt16LittleEndian(span[(o + 4)..], (ushort)r.Width);
-            BinaryPrimitives.WriteUInt16LittleEndian(span[(o + 6)..], (ushort)r.Height);
-            BinaryPrimitives.WriteUInt32LittleEndian(span[(o + 8)..], (uint)jpegs[i].Length);
-            jpegs[i].CopyTo(span[(o + 12)..]);
-            o += 12 + jpegs[i].Length;
-        }
-        return message;
-    }
-
-    static byte[] VideoMessage(byte flags, int w, int h, byte[] data)
-    {
-        var message = new byte[6 + data.Length];
+        var message = new byte[8 + data.Length];
         message[0] = VideoType;
         message[1] = flags;
         BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(2), (ushort)w);
         BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(4), (ushort)h);
-        data.CopyTo(message, 6);
+        BinaryPrimitives.WriteUInt16LittleEndian(message.AsSpan(6), (ushort)Math.Min(65_535, bitrate / 1000));
+        data.CopyTo(message, 8);
         return message;
     }
 }

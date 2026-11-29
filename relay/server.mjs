@@ -66,14 +66,21 @@ const MAX_SESSION_TEXT = 8 * 1024 * 1024; // characters of commands and output k
 const MAX_IMAGES = 20; // screenshots kept per session
 const MAX_IMAGE_BYTES = 150 * 1024 * 1024; // screenshots kept across all sessions
 const MAX_VIEWER_BUFFER = 2 * 1024 * 1024; // a viewer this far behind skips live view frames
-// Images: JPEG tiles of what changed, at most `fps` a second. Video: H.264 at `videoFps` and `bitrate`.
+const MAX_VIEWER_LAG_MS = 1500; // or one whose oldest unreceived frame is this much past its round trip
+// The live view's H.264: width, frames a second and bitrate. Auto (the default) starts at `bitrate` and follows the
+// connection up to `maxBitrate` (rateTick here, AutoRate in the agent), stepping the width down when it is low.
 const VIDEO_PRESETS = {
-  low: { maxWidth: 960, fps: 5, quality: 40, videoFps: 10, bitrate: 600_000 },
-  medium: { maxWidth: 1280, fps: 10, quality: 55, videoFps: 20, bitrate: 1_500_000 },
-  high: { maxWidth: 1920, fps: 15, quality: 70, videoFps: 30, bitrate: 4_000_000 },
+  auto: { maxWidth: 1920, fps: 30, bitrate: 2_000_000, maxBitrate: 8_000_000, auto: true },
+  low: { maxWidth: 960, fps: 10, bitrate: 600_000 },
+  medium: { maxWidth: 1280, fps: 20, bitrate: 1_500_000 },
+  high: { maxWidth: 1920, fps: 30, bitrate: 4_000_000 },
 };
 // The admin panel's Custom preset: any of these fields, kept within these limits.
-const CUSTOM_LIMITS = { maxWidth: [320, 4096], fps: [1, 30], quality: [10, 95], videoFps: [1, 60], bitrate: [100_000, 20_000_000] };
+const CUSTOM_LIMITS = { maxWidth: [320, 4096], fps: [1, 60], bitrate: [250_000, 20_000_000] };
+// Auto, the viewers' side: the bitrate the agent is told they can take (stream_rate), from their frame receipts.
+const AUTO_MIN_BITRATE = 250_000;
+const RATE_TICK_MS = 1000;
+const MAX_INFLIGHT = 2000; // frames per viewer waiting for its receipt; more and it is too far behind
 // Not a schedule: the shortest gap between two requests for a whole picture, which are made only when a viewer
 // needs one (it joined a running stream, fell behind, or its decoder failed).
 const REFRESH_MS = 500;
@@ -284,7 +291,7 @@ function newRecord(pc, sid, secretValue, info, ip, connectedAt) {
     knownCode: null,
     operatorAt: null,
     events: [],
-    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, controller: null, prefer: 'video', mode: 'tiles', refreshAt: 0, custom: { ...VIDEO_PRESETS.medium } },
+    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'auto', monitor: 0, monitors: [], error: null, controller: null, refreshAt: 0, custom: { ...VIDEO_PRESETS.medium }, seq: 0, rate: 0, rateDownAt: 0 },
   };
 }
 
@@ -533,7 +540,7 @@ function recordGone(rec, how) {
 /** Tells the panels watching a session where its live view stands, and which of them has control. */
 function videoState(rec) {
   const v = rec.video;
-  const base = { t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, custom: v.custom, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked), mode: v.mode, prefer: v.prefer };
+  const base = { t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, custom: v.custom, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked), rate: v.preset === 'auto' ? v.rate : null };
   for (const a of v.viewers) {
     if (a.readyState === a.OPEN) a.send(JSON.stringify({ ...base, control: v.controller === a ? 'mine' : v.controller ? 'other' : null }));
   }
@@ -549,11 +556,6 @@ function cleanCustom(c, fallback) {
   return out;
 }
 
-/** What the stream carries: video unless images were asked for. (A PC without an H.264 encoder sends images anyway.) */
-function effectiveMode(v) {
-  return v.prefer === 'images' ? 'tiles' : 'h264';
-}
-
 /** Starts the agent's frame stream, or changes its settings, with the code the agent already accepted. */
 async function startStream(rec) {
   const s = rec.session;
@@ -564,13 +566,15 @@ async function startStream(rec) {
   v.state = 'starting';
   v.error = null;
   v.blocked = false;
-  v.mode = effectiveMode(v);
   for (const a of v.viewers) a.needFull = true; // the agent starts a new stream with a whole picture
-  videoState(rec);
   const p = v.preset === 'custom' ? v.custom : VIDEO_PRESETS[v.preset];
-  const settings = v.mode === 'h264'
-    ? { maxWidth: p.maxWidth, fps: p.videoFps, quality: p.quality, mode: 'h264', bitrate: p.bitrate }
-    : { maxWidth: p.maxWidth, fps: p.fps, quality: p.quality, mode: 'tiles' };
+  const settings = { maxWidth: p.maxWidth, fps: p.fps, bitrate: p.bitrate };
+  if (p.auto) {
+    Object.assign(settings, { auto: true, maxBitrate: p.maxBitrate });
+    v.rate = p.bitrate;
+    v.rateDownAt = 0;
+  }
+  videoState(rec);
   try {
     const r = await request(s, { t: 'stream_start', code: rec.knownCode, monitor: v.monitor, ...settings }, 15_000);
     if (v.stream !== stream) return; // stopped or changed meanwhile
@@ -579,7 +583,7 @@ async function startStream(rec) {
       ? r.monitors.slice(0, 16).map((m) => ({ width: Number(m.width) || 0, height: Number(m.height) || 0, primary: m.primary === true }))
       : [];
     if (!wasOn) {
-      log('live view started', label(s), v.preset, v.mode);
+      log('live view started', label(s), v.preset);
       addEvent(rec, { kind: 'video', text: 'Live view started' });
     }
   } catch (e) {
@@ -611,40 +615,139 @@ function stopStream(rec) {
 }
 
 /**
- * A frame from an agent (JPEG tiles or H.264, see LiveStream in the agent): acknowledged (the agent sends the next
- * one only then) and passed to the viewers. Frames build on the ones before, so a viewer that joined, or fell more
- * than MAX_VIEWER_BUFFER behind, gets nothing until a frame that gives the whole picture (flag 1), which the
- * agent is asked for.
+ * A frame from an agent (H.264, see LiveStream in the agent): acknowledged (the agent sends the next one only then)
+ * and passed to the viewers with the stream number and a sequence number, which each viewer acknowledges in turn
+ * (`got`). Frames build on the ones before, so a viewer that joined, has MAX_VIEWER_BUFFER queued here, or has not
+ * received a frame sent MAX_VIEWER_LAG_MS past its round trip (data in the network and the system's buffers) gets
+ * nothing more until it has caught up and a keyframe (flag 1) comes, which the agent is asked for: a slow viewer sees
+ * fewer frames, not an old picture.
  */
 function onFrame(s, data) {
   const rec = s.rec;
   const v = rec?.video;
   if (!v || v.state === 'off' || !v.stream) return; // from a stream that was stopped
   send(s.ws, { t: 'frame_ack' });
-  if (data.length < 6) return;
+  if (data.length < 8) return;
   const whole = (data[1] & 1) === 1;
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(v.stream);
+  const seq = (v.seq = (v.seq + 1) >>> 0);
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(v.stream, 0);
+  header.writeUInt32BE(seq, 4);
   const frame = Buffer.concat([header, data]);
-  let waiting = false;
+  const now = Date.now();
+  let ready = false; // a viewer waits for a keyframe and could take one now
   for (const a of v.viewers) {
     if (a.readyState !== a.OPEN) continue;
+    const oldest = a.inflight?.size ? a.inflight.values().next().value.at : null;
     if (a.needFull && !whole) {
-      waiting = true;
+      if (oldest === null && a.bufferedAmount < MAX_VIEWER_BUFFER) ready = true;
       continue;
     }
-    if (a.bufferedAmount >= MAX_VIEWER_BUFFER) {
+    const late = oldest !== null && now - oldest > (a.minDelay ?? 0) + MAX_VIEWER_LAG_MS;
+    if (a.bufferedAmount >= MAX_VIEWER_BUFFER || late || (a.needFull && oldest !== null)) {
+      // Behind: nothing more until it has received what is on its way (then a keyframe).
+      if (!a.needFull) a.skipped = true; // for Auto: this viewer cannot keep up
       a.needFull = true;
-      waiting = true;
       continue;
     }
     a.needFull = false;
     a.send(frame);
+    a.inflight ??= new Map();
+    a.inflight.set(seq, { at: now, bytes: frame.length });
+    a.unacked = (a.unacked || 0) + frame.length;
+    if (a.inflight.size > MAX_INFLIGHT) {
+      a.inflight.clear(); // far behind: count it as unable to keep up
+      a.unacked = 0;
+      a.skipped = true;
+    }
   }
-  if (waiting) refreshStream(rec);
+  if (ready) refreshStream(rec); // not while it is still behind: the keyframe would be held back too
 }
 
-/** Asks the agent for a whole picture next (a keyframe, or a whole frame of tiles), at most every REFRESH_MS. */
+/** A viewer received frame `seq`: how long it took, against the shortest lately (its round trip), says how far behind it is. */
+function got(a, msg) {
+  const rec = records.get(String(msg.key || ''));
+  if (!rec || a.watching !== rec.key || !a.inflight) return;
+  const f = a.inflight.get(msg.seq);
+  if (!f) return;
+  a.inflight.delete(msg.seq);
+  a.unacked = Math.max(0, (a.unacked || 0) - f.bytes);
+  const now = Date.now();
+  const delay = now - f.at;
+  a.acked = (a.acked || 0) + f.bytes; // what got through this tick
+  a.delay = a.delay == null ? delay : a.delay * 0.8 + delay * 0.2;
+  // The round trip: the shortest delay over the last 30 to 60 s (two windows), so a lasting queue still shows.
+  const bucket = Math.floor(now / 30_000);
+  if (a.minBucket !== bucket) {
+    a.prevMin = a.curMin ?? delay;
+    a.curMin = delay;
+    a.minBucket = bucket;
+  } else {
+    a.curMin = Math.min(a.curMin, delay);
+  }
+  a.minDelay = Math.min(a.prevMin ?? delay, a.curMin);
+}
+
+/**
+ * Auto, once a second per stream: the bitrate the viewers can take. Per viewer, its lag is how much its receipts
+ * trail its round trip. One that skipped a frame (too much queued), has a frame unacknowledged for 2 s, or lags by
+ * more than 400 ms cuts it to 70%, or straight to 85% of what that viewer received in the last second when that is
+ * lower (its line is full, so that is about what it can take); a lag over 150 ms cuts it by 10%, not below that 85%.
+ * A viewer whose lag is already falling (its queue draining) holds it instead, and so does a cut to what a viewer
+ * received, for as long as what it has not received yet takes at that rate (at most 10 s): receipts of frames queued
+ * before the cut still arrive late, and would cut it again and again. Skipping a frame cuts at any time. When every viewer keeps up (under 60 ms) for 4 s
+ * it rises by 15%. The agent takes the lower of this and its own upload estimate.
+ */
+function rateTick(rec) {
+  const v = rec.video;
+  if (v.state !== 'on' || v.preset !== 'auto' || !v.viewers.size || !rec.session || !rec.knownCode) return;
+  const now = Date.now();
+  let cut = Infinity;
+  let hold = now < (v.holdUntil || 0);
+  let drain = 0; // after a cut to what a viewer received: how long its queue needs
+  let anySkipped = false;
+  let maxLag = 0;
+  for (const a of v.viewers) {
+    const through = ((a.acked || 0) * 8 * 1000) / RATE_TICK_MS;
+    a.acked = 0;
+    const lag = a.delay != null && a.minDelay != null ? Math.max(0, a.delay - a.minDelay) : 0;
+    const oldest = a.inflight?.size ? a.inflight.values().next().value.at : null;
+    const stuck = oldest !== null && now - oldest > 2000;
+    const skipped = a.skipped;
+    a.skipped = false;
+    const improving = a.lastLag != null && lag < a.lastLag * 0.9;
+    a.lastLag = lag;
+    maxLag = Math.max(maxLag, lag);
+    anySkipped ||= skipped;
+    if (skipped || ((stuck || lag > 400) && !improving)) {
+      cut = Math.min(cut, v.rate * 0.7, through > 0 ? through * 0.85 : Infinity);
+      if (through > 0 && through * 0.85 < v.rate * 0.7) drain = Math.max(drain, Math.min(((a.unacked || 0) * 8 * 1000) / through, 10_000));
+    }
+    else if (lag > 150 && !improving) cut = Math.min(cut, v.rate, Math.max(v.rate * 0.9, through * 0.85));
+    else if (lag > 150 || stuck) hold = true;
+  }
+  let rate = v.rate;
+  if (cut !== Infinity && (!hold || anySkipped)) {
+    rate = cut;
+    v.rateDownAt = now;
+    if (drain) v.holdUntil = now + drain;
+  } else if (hold || cut !== Infinity) {
+    v.rateDownAt = now; // catching up: wait
+  } else if (maxLag < 60 && now - v.rateDownAt > 4000) {
+    rate *= 1.15;
+  }
+  rate = Math.round(Math.min(Math.max(rate, AUTO_MIN_BITRATE), VIDEO_PRESETS.auto.maxBitrate));
+  if (Math.abs(rate - v.rate) < v.rate * 0.05) return;
+  v.rate = rate;
+  send(rec.session.ws, { t: 'stream_rate', id: crypto.randomUUID(), code: rec.knownCode, bitrate: rate });
+  videoState(rec);
+}
+
+setInterval(() => {
+  for (const rec of records.values()) rateTick(rec);
+}, RATE_TICK_MS).unref();
+
+/** Asks the agent for a keyframe next, at most every REFRESH_MS. */
 function refreshStream(rec) {
   const v = rec.video;
   const now = Date.now();
@@ -681,18 +784,19 @@ async function watch(a, msg) {
   if (a.watching && a.watching !== rec.key) unwatch(a);
   a.watching = rec.key;
   a.needFull = true;
+  a.inflight = new Map();
+  a.unacked = 0;
+  a.delay = a.minDelay = null;
   const v = rec.video;
   v.viewers.add(a);
   const preset = msg.preset === 'custom' || Object.hasOwn(VIDEO_PRESETS, msg.preset) ? msg.preset : v.preset;
   const custom = preset === 'custom' ? cleanCustom(msg.custom, v.custom) : v.custom;
   const customChanged = preset === 'custom' && JSON.stringify(custom) !== JSON.stringify(v.custom);
   const monitor = Number.isInteger(msg.monitor) && msg.monitor >= -1 && msg.monitor < 16 ? msg.monitor : v.monitor;
-  const prefer = msg.mode === 'video' || msg.mode === 'images' ? msg.mode : v.prefer;
-  if (v.state === 'off' || preset !== v.preset || customChanged || monitor !== v.monitor || prefer !== v.prefer) {
+  if (v.state === 'off' || preset !== v.preset || customChanged || monitor !== v.monitor) {
     v.preset = preset;
     v.custom = custom;
     v.monitor = monitor;
-    v.prefer = prefer;
     await startStream(rec);
     return;
   }
@@ -737,7 +841,7 @@ function cleanControl(list) {
  */
 function control(a, msg) {
   const rec = records.get(String(msg.key || ''));
-  if (!rec || a.watching !== rec.key || !rec.session || !rec.knownCode || rec.video.state !== 'on') return;
+  if (!rec || a.watching !== rec.key || !rec.session || !rec.knownCode || rec.video.state === 'off') return; // on, or restarting with new settings
   const v = rec.video;
   if (msg.end === true) {
     if (v.controller === a) endControl(rec, true);
@@ -1594,6 +1698,8 @@ adminWss.on('connection', (a, req) => {
       control(a, msg);
     } else if (msg.t === 'rename') {
       renamePc(msg.key, msg.name);
+    } else if (msg.t === 'got') {
+      got(a, msg);
     } else if (msg.t === 'refresh') {
       // The panel lost track of the picture (a decoding error): a whole one, please.
       const rec = records.get(String(msg.key || ''));

@@ -33,6 +33,7 @@ sealed unsafe partial class H264Encoder : IDisposable
     static readonly Guid MFSampleExtension_CleanPoint = new("9cdf01d8-a0f0-43ba-b077-eaa06cbd728a");
     static readonly Guid CODECAPI_AVEncMPVGOPSize = new("95f31b26-95a4-41aa-9303-246a7fc6eef1");
     static readonly Guid CODECAPI_AVEncVideoForceKeyFrame = new("398c1b98-8353-475a-9ef2-8f265d260345");
+    static readonly Guid CODECAPI_AVEncCommonMeanBitRate = new("f7222374-2144-4815-b550-a37f8e12ee52");
 
     const int NeedMoreInput = unchecked((int)0xC00D6D72); // MF_E_TRANSFORM_NEED_MORE_INPUT
     const int StreamChange = unchecked((int)0xC00D6D61); // MF_E_TRANSFORM_STREAM_CHANGE
@@ -45,7 +46,7 @@ sealed unsafe partial class H264Encoder : IDisposable
     public int Width { get; }
     public int Height { get; }
     public int Fps { get; }
-    public int Bitrate { get; }
+    public int Bitrate { get; private set; }
 
     IntPtr transform, codecApi;
     bool encoderSamples;
@@ -171,6 +172,14 @@ sealed unsafe partial class H264Encoder : IDisposable
         SetUInt32(t, MF_MT_VIDEO_PRIMARIES, 2); // BT.709
         SetUInt32(t, MF_MT_TRANSFER_FUNCTION, 5); // BT.709
         return t;
+    }
+
+    /// <summary>Changes the bitrate as it runs (Auto); false when this encoder cannot (make a new one).</summary>
+    public bool SetBitrate(int bitrate)
+    {
+        if (codecApi == IntPtr.Zero || !SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, (uint)bitrate)) return false;
+        Bitrate = bitrate;
+        return true;
     }
 
     /// <summary>Asks for the next frame to be a keyframe; false when this encoder cannot be asked (make a new one).</summary>

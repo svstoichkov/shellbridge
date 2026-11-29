@@ -103,8 +103,6 @@
   .stage.controlling canvas { cursor: default; touch-action: none; }
   .vhint { color: var(--muted); font-size: 12.5px; margin: -2px 0 8px; }
   .custom { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin: -2px 0 8px; font-size: 13px; color: var(--muted); }
-  .custom fieldset { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; border: none; margin: 0; padding: 0; }
-  .custom legend { float: left; font-weight: 600; color: var(--text); margin-right: 2px; }
   .custom label { display: flex; gap: 6px; align-items: center; }
   .custom input { width: 86px; padding: 4px 8px; }
   .vhint.other { color: var(--warn); }
@@ -197,15 +195,12 @@
         </div>
         <div id="video" hidden>
           <div class="vbar">
-            <select id="preset" aria-label="Quality">
+            <select id="preset" aria-label="Quality" title="Auto follows the connection: the bitrate and size go down when it is slow and up when there is room">
+              <option value="auto">Auto quality</option>
               <option value="low">Low quality</option>
               <option value="medium">Medium quality</option>
               <option value="high">High quality</option>
               <option value="custom">Custom</option>
-            </select>
-            <select id="mode" aria-label="Picture" title="Video is smoother and uses less data; images are sharper on a still screen">
-              <option value="video">Video</option>
-              <option value="images">Images</option>
             </select>
             <select id="monitor" aria-label="Screen" hidden></select>
             <span class="stats" id="stats"></span>
@@ -217,14 +212,8 @@
           </div>
           <div class="custom" id="custom" hidden>
             <label>Width up to <input type="number" id="c-width" min="320" max="4096" step="10"> px</label>
-            <fieldset><legend>Images</legend>
-              <label><input type="number" id="c-fps" min="1" max="30"> fps</label>
-              <label>JPEG quality <input type="number" id="c-quality" min="10" max="95"></label>
-            </fieldset>
-            <fieldset><legend>Video</legend>
-              <label><input type="number" id="c-vfps" min="1" max="60"> fps</label>
-              <label><input type="number" id="c-bitrate" min="100" max="20000" step="100"> kbit/s</label>
-            </fieldset>
+            <label><input type="number" id="c-fps" min="1" max="60"> fps</label>
+            <label><input type="number" id="c-bitrate" min="250" max="20000" step="100"> kbit/s</label>
           </div>
           <p class="vhint" id="control-hint" hidden>Your mouse and keyboard now go to this PC while the view has focus (click it). In full screen, keys like Windows, Alt+Tab and Esc do too (hold Esc to leave full screen). Ctrl+Alt+Del cannot be sent.</p>
           <div class="stage" id="stage" tabindex="0">
@@ -278,7 +267,7 @@ const state = {
   retry: 0,
   // the live view this page asked for
   watching: null, // session key
-  video: { state: 'off', stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, blocked: false, needCode: false, prefer: 'video', mode: null, custom: loadCustom() },
+  video: { state: 'off', stream: 0, preset: 'auto', monitor: 0, monitors: [], error: null, blocked: false, needCode: false, custom: loadCustom() },
 };
 
 // ---------------------------------------------------------------- sign-in
@@ -637,7 +626,7 @@ const canvas = $('canvas');
 const ctx = canvas.getContext('2d');
 let frames = 0;
 let bytes = 0;
-let carries = ''; // what the frames carry, for the stats line
+let carries = ''; // the stream's bitrate and capture, for the stats line
 
 // Whether this browser can decode H.264 (WebCodecs). The live view needs it: the relay refuses a viewer without.
 const caps = { h264: false, checked: false };
@@ -656,21 +645,21 @@ const NO_H264 = 'This browser cannot decode H.264 video, which the live view nee
 
 function sendWatch(code) {
   const v = state.video;
-  send({ t: 'watch', key: state.watching, preset: v.preset, custom: v.preset === 'custom' ? v.custom : undefined, monitor: v.monitor, mode: v.prefer, h264: caps.h264, code: code || undefined });
+  send({ t: 'watch', key: state.watching, preset: v.preset, custom: v.preset === 'custom' ? v.custom : undefined, monitor: v.monitor, h264: caps.h264, code: code || undefined });
 }
 
 // The Custom preset: the fields of a preset, as the relay's VIDEO_PRESETS has them (bitrate shown in kbit/s).
 // This browser remembers them.
-const CUSTOM_FIELDS = [['c-width', 'maxWidth', 1], ['c-fps', 'fps', 1], ['c-quality', 'quality', 1], ['c-vfps', 'videoFps', 1], ['c-bitrate', 'bitrate', 1000]];
+const CUSTOM_FIELDS = [['c-width', 'maxWidth', 1], ['c-fps', 'fps', 1], ['c-bitrate', 'bitrate', 1000]];
 
 function loadCustom() {
   try {
     const c = JSON.parse(localStorage.getItem('shellbridge.custom') || 'null');
-    if (c && typeof c === 'object') return { maxWidth: 1280, fps: 10, quality: 55, videoFps: 20, bitrate: 1_500_000, ...c };
+    if (c && typeof c === 'object') return { maxWidth: Number(c.maxWidth) || 1280, fps: Number(c.videoFps ?? c.fps) || 20, bitrate: Number(c.bitrate) || 1_500_000 };
   } catch {
     // no storage: the defaults
   }
-  return { maxWidth: 1280, fps: 10, quality: 55, videoFps: 20, bitrate: 1_500_000 };
+  return { maxWidth: 1280, fps: 20, bitrate: 1_500_000 };
 }
 
 function renderCustom() {
@@ -729,12 +718,12 @@ function onVideo(msg) {
   }
   if (msg.preset) v.preset = msg.preset;
   if (msg.custom && msg.preset === 'custom') v.custom = msg.custom; // as the relay kept it (within its limits)
-  if (msg.prefer) v.prefer = msg.prefer;
-  v.mode = msg.mode || null;
+  v.rate = msg.rate ?? null; // Auto: what the relay estimates the viewers can take
   if (msg.monitor !== undefined) v.monitor = msg.monitor;
   if (msg.monitors) v.monitors = msg.monitors;
   v.control = msg.control || null;
-  if (control.on && (msg.state !== 'on' || v.control === 'other')) setControl(false, false); // ended, or another panel took over
+  // Control stays while the stream restarts with new settings (state starting); it ends with the live view, or another panel takes it.
+  if (control.on && (msg.state === 'off' || msg.state === 'need_code' || v.control === 'other')) setControl(false, false);
   renderVideo();
 }
 
@@ -752,7 +741,6 @@ function renderVideo() {
   $('code-error').textContent = v.needCode ? v.error || '' : '';
   if (v.needCode) setTimeout(() => $('code').focus(), 0);
   $('preset').value = v.preset;
-  $('mode').value = v.prefer;
   renderCustom();
   const mons = v.monitors || [];
   $('monitor').hidden = mons.length < 2;
@@ -763,8 +751,8 @@ function renderVideo() {
     );
     $('monitor').value = String(v.monitor);
   }
-  if (v.state !== 'on') $('stats').textContent = '';
-  $('control').disabled = v.state !== 'on';
+  if (v.state !== 'on' && v.state !== 'starting') $('stats').textContent = '';
+  $('control').disabled = v.state !== 'on' && !control.on;
   const pc = state.sessions.get(state.watching || state.selected);
   $('sas').hidden = !(pc && pc.service);
   $('sas').disabled = v.state !== 'on';
@@ -773,83 +761,31 @@ function renderVideo() {
   if (!control.on && v.control === 'other') $('control-hint').textContent = 'Another admin panel has control of this PC. Take control to take it over.';
 }
 
-// Frames from the relay: [stream (u32 BE)] then the agent's message: [type, flags, width (u16 LE), height (u16 LE)],
-// then for images (type 1) [count (u16 LE)] and per tile [x, y, width, height (u16 LE each), length (u32 LE), JPEG],
-// for video (type 2) H.264 in Annex B. Flag 1: the frame gives the whole picture; flag 2: Desktop Duplication.
-// Each frame builds on the ones before, so none may be skipped: after a gap, wait for a whole picture.
-const tiles = { queue: [], busy: false, ready: false };
+// Frames from the relay: [stream (u32 BE), sequence (u32 BE)] then the agent's message: [type 2, flags, width,
+// height, bitrate in kbit/s (u16 LE each)] and H.264 in Annex B. Flag 1: a keyframe; flag 2: Desktop Duplication.
+// Each frame builds on the ones before, so none may be skipped: after a gap, wait for a keyframe. Every frame is
+// acknowledged at once (`got`), which is how the relay's Auto sees whether this connection keeps up.
 const video = { decoder: null, codec: '', needKey: true, ts: 0 };
 
 function onFrame(buf) {
-  if (!state.watching || buf.byteLength < 10) return;
+  if (!state.watching || buf.byteLength < 16) return;
   const dv = new DataView(buf);
   if (dv.getUint32(0) !== state.video.stream) return; // from an earlier stream
-  bytes += buf.byteLength - 4;
-  const type = dv.getUint8(4);
-  const flags = dv.getUint8(5);
-  carries = `${type === 2 ? 'video' : 'images'} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'}`;
-  if (type === 1) pushTiles(buf, flags);
-  else if (type === 2) pushVideo(buf, flags);
+  send({ t: 'got', key: state.watching, seq: dv.getUint32(4) });
+  bytes += buf.byteLength - 8;
+  const flags = dv.getUint8(9);
+  const kbps = dv.getUint16(14, true);
+  carries = `${(kbps / 1000).toFixed(1)} Mbit/s${state.video.preset === 'auto' ? ' auto' : ''} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'}`;
+  if (dv.getUint8(8) === 2) pushVideo(buf, flags);
 }
 
 function resetPicture() {
-  tiles.queue = [];
-  tiles.ready = false;
   closeDecoder();
   carries = '';
 }
 
 function requestRefresh() {
   if (state.watching) send({ t: 'refresh', key: state.watching });
-}
-
-function pushTiles(buf, flags) {
-  closeDecoder();
-  if (flags & 1) tiles.queue = []; // a whole picture: whatever still waits is covered by it
-  tiles.queue.push(buf);
-  if (!tiles.busy) drawTiles();
-}
-
-async function drawTiles() {
-  tiles.busy = true;
-  while (tiles.queue.length) {
-    const buf = tiles.queue.shift();
-    const dv = new DataView(buf);
-    const whole = (dv.getUint8(5) & 1) === 1;
-    const w = dv.getUint16(6, true);
-    const h = dv.getUint16(8, true);
-    const n = dv.getUint16(10, true);
-    if (!whole && (!tiles.ready || canvas.width !== w || canvas.height !== h)) continue; // wait for a whole picture
-    const parts = [];
-    let o = 12;
-    for (let i = 0; i < n && o + 12 <= buf.byteLength; i++) {
-      const len = dv.getUint32(o + 8, true);
-      if (o + 12 + len > buf.byteLength) break;
-      parts.push({ x: dv.getUint16(o, true), y: dv.getUint16(o + 2, true), blob: new Blob([new Uint8Array(buf, o + 12, len)], { type: 'image/jpeg' }) });
-      o += 12 + len;
-    }
-    let images;
-    try {
-      images = await Promise.all(parts.map((p) => createImageBitmap(p.blob)));
-    } catch {
-      tiles.ready = false; // a broken tile: start again from a whole picture
-      requestRefresh();
-      continue;
-    }
-    if (whole) {
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
-      tiles.ready = true;
-    }
-    images.forEach((img, i) => {
-      ctx.drawImage(img, parts[i].x, parts[i].y);
-      img.close();
-    });
-    frames++;
-  }
-  tiles.busy = false;
 }
 
 function closeDecoder() {
@@ -859,11 +795,9 @@ function closeDecoder() {
 }
 
 function pushVideo(buf, flags) {
-  tiles.queue = [];
-  tiles.ready = false;
   const key = (flags & 1) === 1;
   if (video.needKey && !key) return;
-  const data = new Uint8Array(buf, 10);
+  const data = new Uint8Array(buf, 16);
   if (key) {
     const codec = avcCodec(data);
     if (!codec) return;
@@ -912,11 +846,6 @@ function avcCodec(data) {
   }
   return null;
 }
-
-$('mode').addEventListener('change', () => {
-  state.video.prefer = $('mode').value;
-  if (state.watching) sendWatch();
-});
 
 setInterval(() => {
   if (state.watching && state.video.state === 'on') {
