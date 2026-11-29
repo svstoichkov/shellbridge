@@ -31,7 +31,7 @@ shellbridge hands out a remote shell on someone's PC, so it is designed so that 
 - **Always reachable is the person's choice, and a standing password.** With Start with Windows on, the PC keeps a session on with a code that stays the same, so whoever has that code (and the operator token) can reach it at any time without asking. The window still lists everything done, and unticking the box ends it and invalidates the code. Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
 - **No planted DLLs.** The exe usually runs elevated from the Downloads folder, so it loads Windows DLLs from System32 only, never from its own folder: a DLL dropped next to it cannot run with its rights. PowerShell talks to the agent over a private pipe that only the PowerShell process the agent started may use.
 - **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result, and says when the helper is watching the screen live. The relay logs every connection and session, each command's size and hash (not its text, which may hold secrets) and each input action (not the text typed).
-- **The admin panel is for you alone.** It needs its own password (not the operator token, which every AI session using the MCP server can read), shows commands, output and screenshots that may hold secrets, and keeps them only in the relay's memory. Its live view and control need the session code like everything else that touches a PC: nobody sees or controls a screen whose code was never handed out. Keep `/admin` off the internet, like `/api`.
+- **The admin panel is for you alone.** It needs its own password (not the operator token, which every AI session using the MCP server can read), shows commands, output and screenshots that may hold secrets, and keeps them only in the relay's memory. The only thing it writes to disk is the names you give PCs, and only with `NAMES_FILE`. Its live view and control need the session code like everything else that touches a PC: nobody sees or controls a screen whose code was never handed out. Keep `/admin` off the internet, like `/api`.
 - **Privileges are theirs to give.** The exe asks for `highestAvailable`: an administrator gets a UAC prompt and runs elevated, a standard user runs as themselves.
 - **Their PC is untrusted from your side.** What you get back (output, files, the screen) can be crafted to mislead you, or an AI agent working for you. See [Restricted operator setup](#restricted-operator-setup).
 
@@ -44,7 +44,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.13.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.14.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -56,8 +56,10 @@ services:
       OPERATOR_TOKEN_FILE: /data/operator_token
       ADMIN_TOKEN_FILE: /data/admin_token    # the admin panel's password; leave out to turn the panel off
       EXE_PATH: /data/shellbridge.exe        # served at /shellbridge.exe and listed on the download page
+      NAMES_FILE: /state/pc-names.json       # names given to PCs in the admin panel; leave out to keep them in memory
     volumes:
       - ./shellbridge-data:/data:ro           # operator_token, admin_token (mode 0600, owner 1000) and shellbridge.exe
+      - ./shellbridge-state:/state            # writable by owner 1000: the PC names
     expose:
       - 8080
 ```
@@ -68,6 +70,7 @@ services:
 | `OPERATOR_TOKEN` / `OPERATOR_TOKEN_FILE` | Bearer token for `/api` (required) |
 | `ADMIN_TOKEN` / `ADMIN_TOKEN_FILE` | Password of the admin panel at `/admin` (optional; without it the panel is off and the relay keeps no activity or codes) |
 | `EXE_PATH` | Agent exe to offer for download: served at `/<file name>` and listed, with the version read from the exe, on the download page at `/` and in `/downloads.json`, with the update signature from `<EXE_PATH>.sig` if there is one (optional) |
+| `NAMES_FILE` | JSON file for the names given to PCs in the admin panel, in a folder the relay can write (optional; without it names last until the relay restarts) |
 | `PORT` | Listen port, default `8080` |
 
 Generate the secrets with something like `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
@@ -165,12 +168,13 @@ How the remote session behaves: up to 8 named PowerShell sessions per PC, each w
 
 With `ADMIN_TOKEN` set, the relay serves an admin panel at `/admin` for you, the person running it: sign in with that password (your browser can remember it). It shows:
 
-- **The PCs**: every PC with a session on, and those that disconnected or ended in the last two hours, with the user, Windows and PowerShell versions, address, whether it runs as administrator, whether a helper has connected with the code, and what is running.
+- **The PCs**: every PC with a session on, and those whose session disconnected or ended in the last two hours, with the user, Windows and PowerShell versions, address, whether it runs as administrator, whether a helper has connected with the code, and what is running. Each PC appears once, however many sessions it had: its next session continues the same entry and activity (a PC running two sessions at the same time shows twice until one of them ends). The agent tells PCs apart by a hash of Windows' machine id and the computer name.
+- **Names of your own**: Rename gives a PC a name in the panel, with its computer name underneath; an empty name gives back the computer name. With `NAMES_FILE` the names survive relay restarts and come back whenever the PC connects.
 - **What happens on a PC, as it happens**: select one to follow each command with its output, exit code and duration, every screenshot your AI agent took (click to enlarge), and each batch of clicks, keys and typed text with the screenshot of its outcome. A command shows up the moment it starts and is filled in when it finishes.
 - **A live view of its screen**: press Live view to watch the PC's screen, about 4 to 12 frames a second depending on the quality you pick, any monitor or all of them, full screen if you like. Once a helper has connected to that PC with its code, one click starts it; otherwise the panel asks you for the code. The person at the PC sees in their window that their helper is watching, and when they stop. Frames are JPEG and sent only when the screen changes, and the agent sends the next one only after the relay has passed on the last, so a slow connection gets fewer frames instead of a backlog. The lock screen and UAC prompts cannot be captured; the view says so until they are gone.
 - **Control, like remote desktop software**: Take control sends your mouse (moves, clicks, drags, the wheel) and keyboard to the PC while the live view has focus. Keys go as scan codes, so the PC's own keyboard layout decides what they type. In full screen, Chrome and Edge pass Windows, Alt+Tab and Esc to the PC too (hold Esc to leave full screen). One panel controls a PC at a time; the person's window says "Your helper is controlling this PC", and when control ends. Ctrl+Alt+Del cannot be sent, and a non-elevated agent cannot control windows running as administrator.
 
-The panel's record of a session lives only in the relay's memory, never on disk, and stays for two hours after the session ends: up to 500 entries, 256 KB of each command or output, 8 MB of text and 20 screenshots per session, 150 MB of screenshots in all. A restart of the relay clears it and signs you out. Sign-ins last 12 hours; 10 wrong passwords in a minute lock the sign-in for a minute. Watching does not count as activity, so a session still ends after an hour in which the helper sent nothing.
+The panel's record of a PC lives only in the relay's memory, never on disk, and stays for two hours after its last session ends: up to 500 entries, 256 KB of each command or output, 8 MB of text and 20 screenshots per PC, 150 MB of screenshots in all. A restart of the relay clears it and signs you out. Sign-ins last 12 hours; 10 wrong passwords in a minute lock the sign-in for a minute. Watching does not count as activity, so a session still ends after an hour in which the helper sent nothing.
 
 ### Restricted operator setup
 
@@ -220,7 +224,7 @@ There is no backwards compatibility: the relay accepts only agents and MCP serve
 - Windows 10 and 11, x64 (ARM64 PCs run it under emulation).
 - Secure screens (UAC prompts, the lock screen, the sign-in screen) cannot be captured or controlled; the person at the PC handles them.
 - A non-elevated agent cannot send input to elevated windows (Windows blocks it); run the agent as administrator to control them.
-- An AI agent works from screenshots, which are stills: it takes a new one after each action. The live view in the admin panel is for people, and is view only.
-- Sessions live in the relay's memory; restarting the relay makes agents reconnect with the same session code, but a command in flight is lost, and so is the admin panel's record of every session.
+- An AI agent works from screenshots, which are stills: it takes a new one after each action. The live view in the admin panel, and its control, are for people.
+- Sessions live in the relay's memory; restarting the relay makes agents reconnect with the same session code, but a command in flight is lost, and so is the admin panel's record of every PC (not the names given to PCs, with `NAMES_FILE`).
 - A session ends by itself after an hour in which the helper sent nothing (a running command or screen action counts as activity). Start the exe with `--idle-minutes N` (1 to 1440) for another limit.
 - At most 20 sessions per relay and 3 per address.

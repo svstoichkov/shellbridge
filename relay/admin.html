@@ -85,6 +85,9 @@
   .head .meta { color: var(--muted); margin-top: 2px; font-size: 13px; }
   .head .badges { margin-top: 7px; }
   .head .actions { display: flex; gap: 8px; align-items: center; }
+  .btn.small { padding: 1px 8px; font-size: 12.5px; font-weight: 400; color: var(--muted); }
+  .renameform { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .renameform input[type=text] { font-size: 16px; width: min(100%, 300px); }
 
   /* live view */
   #video { border-bottom: 1px solid var(--line); background: var(--panel-2); padding: 10px 18px 14px; }
@@ -171,7 +174,12 @@
       <section id="session" hidden>
         <div class="head">
           <div class="info">
-            <h1><span class="dot" id="s-dot"></span><span id="s-host"></span></h1>
+            <h1 id="s-title"><span class="dot" id="s-dot"></span><span id="s-host"></span><button class="btn small" id="rename" type="button" title="Give this PC a name of your own">Rename</button></h1>
+            <form class="renameform" id="rename-form" hidden>
+              <input type="text" id="rename-input" maxlength="64" aria-label="PC name" autocomplete="off">
+              <button class="btn primary" type="submit">Save</button>
+              <button class="btn" type="button" id="rename-cancel">Cancel</button>
+            </form>
             <div class="meta" id="s-meta"></div>
             <div class="meta" id="s-state"></div>
             <div class="badges" id="s-badges"></div>
@@ -354,7 +362,8 @@ function onMessage(msg) {
     case 'gone':
       state.sessions.delete(msg.key);
       renderList();
-      if (msg.key === state.selected) select(null);
+      // A PC's extra entry joined its other one (msg.to): show that.
+      if (msg.key === state.selected) select(msg.to && state.sessions.has(msg.to) ? msg.to : null);
       break;
     case 'events':
       if (msg.key === state.selected) renderEvents(msg.events);
@@ -388,7 +397,7 @@ function badges(s) {
 function stateLine(s) {
   if (s.state === 'connected') return `Connected ${shortTime(s.connectedAt)}`;
   if (s.state === 'disconnected') return `Disconnected ${shortTime(s.endedAt)}`;
-  return `Ended ${shortTime(s.endedAt)}`;
+  return `Session ended ${shortTime(s.endedAt)}`;
 }
 
 function renderList() {
@@ -398,14 +407,15 @@ function renderList() {
     ...list.map((s) =>
       h('li', {},
         h('button', { type: 'button', 'aria-current': s.key === state.selected ? 'true' : 'false', onclick: () => select(s.key) },
-          h('span', { class: 'row1' }, h('span', { class: `dot ${s.state}` }), h('span', { class: 'host', text: s.host || '?' })),
-          h('span', { class: 'sub', text: `${s.user} · ${stateLine(s)} · ${s.ip}` }),
+          h('span', { class: 'row1' }, h('span', { class: `dot ${s.state}` }), h('span', { class: 'host', text: s.name || s.host || '?' })),
+          h('span', { class: 'sub', text: `${s.name ? `${s.host} · ` : ''}${s.user} · ${stateLine(s)} · ${s.ip}` }),
           badges(s).length ? h('span', { class: 'badges' }, badges(s)) : null)))
   );
 }
 
 function select(key) {
   if (state.watching && state.watching !== key) stopWatching();
+  if (key !== state.selected) closeRename();
   state.selected = key;
   state.events = new Map();
   $('events').replaceChildren();
@@ -421,8 +431,8 @@ function renderHead() {
   const s = state.sessions.get(state.selected);
   if (!s) return;
   $('s-dot').className = `dot ${s.state}`;
-  $('s-host').textContent = s.host || '?';
-  $('s-meta').textContent = [s.user, s.os, s.ps && `PowerShell ${s.ps}`, `shellbridge ${s.agent}`, s.ip].filter(Boolean).join(' · ');
+  $('s-host').textContent = s.name || s.host || '?';
+  $('s-meta').textContent = [s.name ? s.host : null, s.user, s.os, s.ps && `PowerShell ${s.ps}`, `shellbridge ${s.agent}`, s.ip].filter(Boolean).join(' · ');
   const parts = [stateLine(s)];
   if (s.state === 'connected') parts.push(`last heard from ${shortTime(s.lastSeen)}`);
   if (s.state === 'disconnected') parts.push('the window was closed or the connection was lost');
@@ -436,6 +446,31 @@ function renderHead() {
   $('watch').title = s.state === 'connected' ? '' : 'The PC is not connected';
 }
 
+/** A name of the admin's own for the selected PC; empty gives it back its computer name. */
+function openRename() {
+  const s = state.sessions.get(state.selected);
+  if (!s) return;
+  $('rename-input').value = s.name || s.host || '';
+  $('rename-input').placeholder = s.host ? `${s.host} (the computer name)` : '';
+  $('s-title').hidden = true;
+  $('rename-form').hidden = false;
+  $('rename-input').select();
+}
+
+function closeRename() {
+  $('rename-form').hidden = true;
+  $('s-title').hidden = false;
+}
+
+$('rename').addEventListener('click', openRename);
+$('rename-cancel').addEventListener('click', closeRename);
+$('rename-input').addEventListener('keydown', (e) => e.key === 'Escape' && closeRename());
+$('rename-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  send({ t: 'rename', key: state.selected, name: $('rename-input').value });
+  closeRename();
+});
+
 // ---------------------------------------------------------------- activity
 
 function nearBottom() {
@@ -446,7 +481,7 @@ function nearBottom() {
 function renderEvents(events) {
   state.events = new Map();
   $('events').replaceChildren();
-  if (!events.length) $('events').append(h('p', { class: 'nothing', id: 'nothing', text: 'Nothing has happened in this session yet. Commands, output, screenshots and clicks appear here as they happen.' }));
+  if (!events.length) $('events').append(h('p', { class: 'nothing', id: 'nothing', text: 'Nothing has happened on this PC yet. Commands, output, screenshots and clicks appear here as they happen.' }));
   for (const ev of events) upsertEvent(ev, true);
   $('events').scrollTop = $('events').scrollHeight;
 }

@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.13.0";
+    public const string Version = "1.14.0";
 
     static int Main(string[] args)
     {
@@ -273,14 +273,35 @@ sealed record ScreenRegion(int X, int Y, int Width, int Height);
 /// <summary>What the live view sends: which monitor (-1: all), how wide, how often and at what JPEG quality.</summary>
 sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Quality);
 
-sealed record SystemInfo(string Host, string User, string Os, bool Elevated, string PowerShell)
+sealed record SystemInfo(string Host, string User, string Os, bool Elevated, string PowerShell, string Pc)
 {
     public static SystemInfo Read() => new(
         Environment.MachineName,
         $"{Environment.UserDomainName}\\{Environment.UserName}",
         OsName(),
         Environment.IsPrivilegedProcess,
-        "");
+        "",
+        PcId());
+
+    /// <summary>
+    /// Tells this PC apart in the admin panel across sessions: a hash of Windows' machine id and the computer
+    /// name (so cloned PCs with their own names stay apart), never the id itself.
+    /// </summary>
+    static string PcId()
+    {
+        string? machine = null;
+        try
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
+            machine = k?.GetValue("MachineGuid") as string;
+        }
+        catch
+        {
+            // Unreadable: the computer name alone.
+        }
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"shellbridge-pc\n{machine}\n{Environment.MachineName.ToUpperInvariant()}"));
+        return Convert.ToHexString(hash, 0, 16).ToLowerInvariant();
+    }
 
     static string OsName()
     {
@@ -462,6 +483,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         w.WriteString("host", info.Host);
         w.WriteString("user", info.User);
         w.WriteString("os", info.Os);
+        w.WriteString("pc", info.Pc);
         w.WriteBoolean("elevated", info.Elevated);
         w.WriteString("ps", info.PowerShell);
         w.WriteString("agent", Program.Version); // the relay accepts only its own version

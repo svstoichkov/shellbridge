@@ -25,6 +25,9 @@ const OPERATOR_TOKEN = secret('OPERATOR_TOKEN');
 // The admin panel's password. Without it the panel is off, and the relay keeps no activity or codes.
 const ADMIN_TOKEN = secret('ADMIN_TOKEN', { optional: true });
 const EXE_PATH = process.env.EXE_PATH || '';
+// Optional: a JSON file for the names given to PCs in the admin panel, the only thing the panel keeps on
+// disk. Without it the names last until the relay restarts.
+const NAMES_FILE = process.env.NAMES_FILE || '';
 
 const MAX_SESSIONS = 20;
 // The agent key is built into every downloadable exe, so anyone can open /agent: these keep
@@ -55,7 +58,8 @@ const ADMIN_SESSION_MS = 12 * 3600_000; // how long a sign-in lasts
 const MAX_LOGIN_FAILURES = 10; // wrong admin passwords per minute, from all addresses
 const KEEP_ENDED_MS = 2 * 3600_000; // how long an ended session stays in the panel
 const FORGET_CODE_MS = 15 * 60_000; // a disconnected session's code is forgotten after this
-const MAX_RECORDS = 40; // sessions in the panel, connected or ended
+const MAX_RECORDS = 40; // PCs in the panel, connected or not
+const MAX_NAME = 64; // characters of a PC name given in the panel
 const MAX_EVENTS = 500; // activity entries kept per session
 const MAX_EVENT_TEXT = 256 * 1024; // characters kept of a command or its output
 const MAX_SESSION_TEXT = 8 * 1024 * 1024; // characters of commands and output kept per session
@@ -234,16 +238,21 @@ function publicInfo(s) {
 // ---------------------------------------------------------------- admin panel: records and activity
 
 /**
- * key -> record of one agent session for the admin panel: { key, sid, secretHash, info, ip, connectedAt,
+ * key -> record of one PC for the admin panel: { key, pc, sid, secretHash, info, ip, connectedAt,
  * lastSeen, state ('connected' | 'disconnected' | 'ended'), endedAt, session (the live session or null),
- * knownCode, operatorAt, events, video }. A record survives reconnects of the same agent session and
- * stays for KEEP_ENDED_MS after it ends. Nothing here is written to disk.
+ * knownCode, operatorAt, events, video }. pc is the agent's PC id (a hash of Windows' machine id and the
+ * computer name), never sent to the panel or logged. A PC's next session continues its record, unless
+ * that record has a live session already: two at once get one record each, and the one whose session goes
+ * first joins the other (foldRecord). sid, secretHash and connectedAt are the latest session's. A record stays for KEEP_ENDED_MS after its last session ends.
+ * Nothing here is written to disk.
  *
  * knownCode is the session code once the agent has accepted it (from the operator, or typed into the
  * panel), so the live view needs no second copy of it; it is never sent to the panel or logged, and is
- * dropped when the session ends, or FORGET_CODE_MS after the PC disconnected.
+ * dropped when the session ends, FORGET_CODE_MS after the PC disconnected, or when the PC's next
+ * session has another code (a fixed Start with Windows code carries over: its hash is checked).
  */
 const records = new Map();
+const pcNames = new Map(loadNames()); // PC id -> the name given in the panel
 const adminTokens = new Map(); // sha256 of a sign-in cookie -> expiry (ms)
 const loginFailures = [];
 let nextEventId = 1;
@@ -253,9 +262,10 @@ function sha256(text) {
   return crypto.createHash('sha256').update(String(text)).digest('hex');
 }
 
-function newRecord(sid, secretValue, info, ip, connectedAt) {
+function newRecord(pc, sid, secretValue, info, ip, connectedAt) {
   return {
     key: crypto.randomBytes(9).toString('base64url'),
+    pc,
     sid,
     secretHash: sha256(secretValue),
     info,
@@ -272,13 +282,74 @@ function newRecord(sid, secretValue, info, ip, connectedAt) {
   };
 }
 
-/** The record an agent's hello continues: its live session's, or a disconnected one with the same id and secret. */
-function recordFor(existing, sid, secretValue) {
+/**
+ * The record an agent's hello continues: its live session's, a disconnected one of the same agent
+ * session (same id and secret), or else the latest record of the same PC without a live session.
+ */
+function recordFor(existing, sid, secretValue, pc) {
   if (existing) return existing.rec;
+  let latest = null;
   for (const rec of records.values()) {
     if (rec.sid === sid && rec.state === 'disconnected' && sameSecret(rec.secretHash, sha256(secretValue))) return rec;
+    if (rec.pc === pc && !rec.session && (!latest || Date.parse(rec.endedAt) > Date.parse(latest.endedAt))) latest = rec;
   }
-  return null;
+  return latest;
+}
+
+/** A new session on a PC already listed: its record now follows that session. */
+function nextSession(rec, sid, secretValue, hash, connectedAt) {
+  if (rec.knownCode && !sameSecret(codeHash(sid, rec.knownCode), hash)) {
+    // Another code: the panel needs it again before it can watch.
+    rec.knownCode = null;
+    const v = rec.video;
+    if (v.viewers.size) {
+      v.error = 'A new session started on this PC: start the live view again with its code';
+      videoState(rec);
+      for (const a of v.viewers) a.watching = null;
+      v.viewers.clear();
+    }
+  }
+  Object.assign(rec, { sid, secretHash: sha256(secretValue), connectedAt });
+}
+
+function cleanName(value) {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_NAME);
+}
+
+function loadNames() {
+  if (!NAMES_FILE) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(NAMES_FILE, 'utf8'));
+    return Object.entries(data)
+      .map(([pc, name]) => [pc, cleanName(name)])
+      .filter(([pc, name]) => /^[0-9a-f]{32}$/.test(pc) && name);
+  } catch (e) {
+    if (e.code !== 'ENOENT') log('could not read the PC names:', e.message);
+    return [];
+  }
+}
+
+function saveNames() {
+  if (!NAMES_FILE) return;
+  const tmp = `${NAMES_FILE}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(Object.fromEntries(pcNames), null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, NAMES_FILE);
+  } catch (e) {
+    log('could not save the PC names:', e.message);
+  }
+}
+
+/** Gives a PC a name of its own in the panel, or back its computer name (empty, or the same). */
+function renamePc(key, value) {
+  const rec = records.get(String(key || ''));
+  if (!rec) return;
+  const name = cleanName(value);
+  if (name && name !== rec.info.host) pcNames.set(rec.pc, name);
+  else pcNames.delete(rec.pc);
+  saveNames();
+  log('PC renamed', rec.info.host || '?');
+  for (const r of records.values()) if (r.pc === rec.pc) adminChanged(r);
 }
 
 function rememberCode(rec, code) {
@@ -292,6 +363,7 @@ function summary(rec) {
   const v = rec.video;
   return {
     key: rec.key,
+    name: pcNames.get(rec.pc) || null,
     host: rec.info.host,
     user: rec.info.user,
     os: rec.info.os,
@@ -399,15 +471,26 @@ function emitEvent(rec, ev) {
   for (const a of adminWss.clients) if (a.subscribed === rec.key && a.readyState === a.OPEN) a.send(msg);
 }
 
-function removeRecord(rec) {
+/** Drops a record from the panel; `to` is the record that took over its activity, which panels showing it switch to. */
+function removeRecord(rec, to = null) {
   for (const a of rec.video.viewers) a.watching = null;
   rec.video.viewers.clear();
   records.delete(rec.key);
-  const msg = JSON.stringify({ t: 'gone', key: rec.key });
+  const msg = JSON.stringify({ t: 'gone', key: rec.key, to });
   for (const a of adminWss.clients) {
-    if (a.subscribed === rec.key) a.subscribed = null;
+    if (a.subscribed === rec.key) a.subscribed = to;
     if (a.readyState === a.OPEN) a.send(msg);
   }
+}
+
+/** A PC's second session at once had a record of its own: once its session is gone, its activity joins the PC's other record. */
+function foldRecord(from, into) {
+  into.events = [...from.events, ...into.events].sort((a, b) => a.id - b.id);
+  if (into.events.length > MAX_EVENTS) into.events.splice(0, into.events.length - MAX_EVENTS);
+  trimText(into);
+  removeRecord(from, into.key);
+  const msg = JSON.stringify({ t: 'events', key: into.key, events: into.events.map(publicEvent) });
+  for (const a of adminWss.clients) if (a.subscribed === into.key && a.readyState === a.OPEN) a.send(msg);
 }
 
 /** The agent's socket closed: 'ended' when it closed normally (End session, the helper's end, idle), else 'disconnected'. */
@@ -435,6 +518,8 @@ function recordGone(rec, how) {
   }
   addEvent(rec, { kind: 'agent', text: how === 'ended' ? 'Session ended' : 'Disconnected' });
   adminChanged(rec);
+  const live = [...records.values()].find((r) => r !== rec && r.pc === rec.pc && r.session);
+  if (live) foldRecord(rec, live);
 }
 
 // ---------------------------------------------------------------- admin panel: live view
@@ -672,8 +757,9 @@ wss.on('connection', (ws, req) => {
       }
       const wanted = String(msg.sid || '');
       const hash = typeof msg.codeHash === 'string' && /^[0-9a-f]{64}$/.test(msg.codeHash) ? msg.codeHash : null;
-      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || msg.secret.length > 256 || !hash) {
-        send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id, code hash or secret' });
+      const pc = typeof msg.pc === 'string' && /^[0-9a-f]{32}$/.test(msg.pc) ? msg.pc : null;
+      if (!SID_RE.test(wanted) || typeof msg.secret !== 'string' || msg.secret.length < 16 || msg.secret.length > 256 || !hash || !pc) {
+        send(ws, { t: 'error', code: 'bad_hello', message: 'invalid session id, code hash, secret or PC id' });
         ws.close(4000, 'bad hello');
         return;
       }
@@ -722,14 +808,17 @@ wss.on('connection', (ws, req) => {
         pending: new Map(),
         rec: null,
       };
-      // The admin panel's record: the same one when this agent session reconnects.
-      let rec = ADMIN_TOKEN ? recordFor(existing, sid, msg.secret) : null;
-      const resumed = Boolean(rec);
+      // The admin panel's record: this PC's, the same one when this agent session reconnects.
+      let rec = ADMIN_TOKEN ? recordFor(existing, sid, msg.secret, pc) : null;
+      const resumed = Boolean(rec) && rec.sid === sid;
+      const knownPc = Boolean(rec) && !resumed && !existing;
       if (ADMIN_TOKEN) {
         if (!rec) {
-          rec = newRecord(sid, msg.secret, s.info, ip, now);
+          rec = newRecord(pc, sid, msg.secret, s.info, ip, now);
           records.set(rec.key, rec);
           pruneRecords();
+        } else if (knownPc) {
+          nextSession(rec, sid, msg.secret, hash, now);
         }
         s.connectedAt = rec.connectedAt;
         Object.assign(rec, { info: s.info, ip, session: s, state: 'connected', endedAt: null, lastSeen: now });
@@ -739,7 +828,7 @@ wss.on('connection', (ws, req) => {
       send(ws, { t: 'welcome', sid });
       log(`agent ${existing || resumed ? 'reconnected' : 'connected'}`, label(s), s.info.user, `admin=${s.info.elevated}`, `agent=${s.info.agent}`, ip);
       if (rec) {
-        addEvent(rec, { kind: 'agent', text: existing || resumed ? 'Reconnected' : `Connected from ${ip}` });
+        addEvent(rec, { kind: 'agent', text: existing || resumed ? 'Reconnected' : knownPc ? `New session, connected from ${ip}` : `Connected from ${ip}` });
         adminChanged(rec);
         // Someone was watching when it dropped: carry on.
         if (rec.video.viewers.size && rec.knownCode) startStream(rec);
@@ -780,8 +869,9 @@ wss.on('connection', (ws, req) => {
       failPending(s, 'the agent disconnected');
       sessions.delete(sid);
       log('agent disconnected', label(s));
-      // The agent closes normally when its session ends; anything else may come back.
-      if (s.rec) recordGone(s.rec, closeCode === 1000 ? 'ended' : 'disconnected');
+      // The agent closes normally when its session ends (it may drop the socket without a close frame after
+      // the helper's end); anything else may come back.
+      if (s.rec) recordGone(s.rec, closeCode === 1000 || s.ending ? 'ended' : 'disconnected');
     }
   });
   ws.on('error', () => {});
@@ -1141,6 +1231,7 @@ async function handleApi(req, res, url) {
       }
       case 'end': {
         addEvent(rec, { kind: 'end' });
+        s.ending = true;
         try {
           await request(s, { t: 'end', code }, 15_000);
         } catch (e) {
@@ -1433,6 +1524,8 @@ adminWss.on('connection', (a, req) => {
       unwatch(a);
     } else if (msg.t === 'control') {
       control(a, msg);
+    } else if (msg.t === 'rename') {
+      renamePc(msg.key, msg.name);
     }
   });
   a.on('close', () => unwatch(a));
