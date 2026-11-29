@@ -56,30 +56,58 @@ static unsafe class ScreenCapture
     {
         Desktop.EnsureInteractive();
         var monitors = Monitors();
-        var (vx, vy, vw, vh) = VirtualScreen();
+        var (x, y, w, h) = Region(req, monitors);
+        return Grab(x, y, w, h, req.MaxWidth, SrcCopy | CaptureBlt, (bits, iw, ih, ci) =>
+        {
+            var png = Png.EncodeBgra(new ReadOnlySpan<byte>((void*)bits, iw * ih * 4), iw, ih);
+            return new Screenshot(png, x, y, w, h, iw, ih, ci.ptScreenPos.X, ci.ptScreenPos.Y, monitors);
+        });
+    }
 
-        int x, y, w, h;
+    /// <summary>
+    /// A live view frame: a monitor (-1: the whole desktop) scaled to at most maxWidth, with the cursor,
+    /// as top-down BGRA in <paramref name="buffer"/> (grown as needed). Without CAPTUREBLT: on a composited
+    /// desktop it adds nothing here and makes the cursor flicker when captured several times a second.
+    /// </summary>
+    public static (int Width, int Height) CaptureFrame(int monitor, int maxWidth, ref byte[] buffer)
+    {
+        Desktop.EnsureInteractive();
+        var (x, y, w, h) = Region(new CaptureRequest(monitor, null, null, null, null, maxWidth), Monitors());
+        var target = buffer;
+        var size = Grab(x, y, w, h, maxWidth, SrcCopy, (bits, iw, ih, _) =>
+        {
+            var length = iw * ih * 4;
+            if (target.Length < length) target = new byte[length];
+            new ReadOnlySpan<byte>((void*)bits, length).CopyTo(target);
+            return (iw, ih);
+        });
+        buffer = target;
+        return size;
+    }
+
+    static (int X, int Y, int Width, int Height) Region(CaptureRequest req, List<MonitorInfo> monitors)
+    {
+        var (vx, vy, vw, vh) = VirtualScreen();
         if (req.Width is > 0 && req.Height is > 0)
         {
-            x = Math.Clamp(req.X ?? vx, vx, vx + vw - 1);
-            y = Math.Clamp(req.Y ?? vy, vy, vy + vh - 1);
-            w = Math.Min(req.Width.Value, vx + vw - x);
-            h = Math.Min(req.Height.Value, vy + vh - y);
+            var x = Math.Clamp(req.X ?? vx, vx, vx + vw - 1);
+            var y = Math.Clamp(req.Y ?? vy, vy, vy + vh - 1);
+            return (x, y, Math.Min(req.Width.Value, vx + vw - x), Math.Min(req.Height.Value, vy + vh - y));
         }
-        else if (req.Monitor == -1)
-        {
-            (x, y, w, h) = (vx, vy, vw, vh);
-        }
-        else
-        {
-            var index = req.Monitor ?? 0;
-            if (index < 0 || index >= monitors.Count)
-                throw new ArgumentException($"There is no monitor {index}: this PC has {monitors.Count} (0 is the primary; -1 captures all).");
-            var m = monitors[index];
-            (x, y, w, h) = (m.X, m.Y, m.Width, m.Height);
-        }
+        if (req.Monitor == -1) return (vx, vy, vw, vh);
+        var index = req.Monitor ?? 0;
+        if (index < 0 || index >= monitors.Count)
+            throw new ArgumentException($"There is no monitor {index}: this PC has {monitors.Count} (0 is the primary; -1 captures all).");
+        var m = monitors[index];
+        return (m.X, m.Y, m.Width, m.Height);
+    }
 
-        var scale = Math.Min(1.0, Math.Clamp(req.MaxWidth, 64, MaxImageWidth) / (double)w);
+    delegate T BitsReader<T>(IntPtr bits, int imageWidth, int imageHeight, CURSORINFO cursor);
+
+    /// <summary>Copies a screen region, scaled down to maxWidth, with the cursor drawn in, into a 32-bit top-down DIB and hands its bits to <paramref name="read"/>.</summary>
+    static T Grab<T>(int x, int y, int w, int h, int maxWidth, uint rop, BitsReader<T> read)
+    {
+        var scale = Math.Min(1.0, Math.Clamp(maxWidth, 64, MaxImageWidth) / (double)w);
         var iw = Math.Max(1, (int)Math.Round(w * scale));
         var ih = Math.Max(1, (int)Math.Round(h * scale));
 
@@ -101,13 +129,13 @@ static unsafe class ScreenCapture
             bool ok;
             if (iw == w && ih == h)
             {
-                ok = BitBlt(mem, 0, 0, w, h, screen, x, y, SrcCopy | CaptureBlt);
+                ok = BitBlt(mem, 0, 0, w, h, screen, x, y, rop);
             }
             else
             {
                 SetStretchBltMode(mem, 4); // HALFTONE
                 SetBrushOrgEx(mem, 0, 0, null);
-                ok = StretchBlt(mem, 0, 0, iw, ih, screen, x, y, w, h, SrcCopy | CaptureBlt);
+                ok = StretchBlt(mem, 0, 0, iw, ih, screen, x, y, w, h, rop);
             }
             if (!ok) throw new InvalidOperationException("Windows refused the screen capture (the screen may be locked).");
 
@@ -116,8 +144,7 @@ static unsafe class ScreenCapture
             if (hasCursor) DrawCursor(mem, ci, x, y, scale);
 
             GdiFlush();
-            var png = Png.EncodeBgra(new ReadOnlySpan<byte>((void*)bits, iw * ih * 4), iw, ih);
-            return new Screenshot(png, x, y, w, h, iw, ih, ci.ptScreenPos.X, ci.ptScreenPos.Y, monitors);
+            return read(bits, iw, ih, ci);
         }
         finally
         {

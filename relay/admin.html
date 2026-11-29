@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shellbridge admin</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20x%3D%222.5%22%20y%3D%222.5%22%20width%3D%2259%22%20height%3D%2259%22%20rx%3D%2214%22%20fill%3D%22%232563EB%22%2F%3E%3Cpath%20d%3D%22M17.3%2019.2%2030.7%2032%2017.3%2044.8M35.8%2044.2h11.6%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f5f7; --panel: #ffffff; --panel-2: #f8f9fb; --text: #1a1a1a; --muted: #5f6368; --faint: #8a8f96;
+    --line: #e2e4e8; --accent: #2563eb; --accent-hover: #1d4ed8; --accent-soft: #e8efff;
+    --ok: #0f7b3f; --ok-soft: #e3f4ea; --warn: #9d5d00; --warn-soft: #fdf1dc; --bad: #c42b1c; --bad-soft: #fde7e5;
+    --code-bg: #f3f4f6; --code-text: #1f2328; --shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+    --mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111317; --panel: #1b1e24; --panel-2: #171a1f; --text: #ececec; --muted: #9aa0a6; --faint: #6f757d;
+      --line: #2c3038; --accent: #3b82f6; --accent-hover: #60a5fa; --accent-soft: #1d2a44;
+      --ok: #4ccb7f; --ok-soft: #173325; --warn: #f0b45a; --warn-soft: #3a2c14; --bad: #ff7b6e; --bad-soft: #3d1c19;
+      --code-bg: #14161a; --code-text: #e6e6e6; --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif; }
+  [hidden] { display: none !important; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  .btn { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 6px 12px; white-space: nowrap; }
+  .btn:hover { background: var(--panel-2); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: var(--accent-hover); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  select, input[type=text], input[type=password] { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 6px 10px; }
+
+  /* sign-in */
+  #login { min-height: 100%; display: grid; place-items: center; padding: 24px 16px; }
+  #login form { width: 100%; max-width: 360px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; box-shadow: var(--shadow); }
+  #login .brand { margin-bottom: 20px; }
+  #login label { display: block; font-weight: 600; margin-bottom: 6px; }
+  #login input { width: 100%; padding: 9px 12px; }
+  #login .btn { width: 100%; margin-top: 14px; padding: 9px; }
+  #login .error { color: var(--bad); min-height: 20px; margin: 10px 0 0; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand svg { width: 32px; height: 32px; flex: none; }
+  .brand strong { font-size: 17px; font-weight: 600; }
+  .brand span { color: var(--muted); }
+
+  /* app frame */
+  #app { height: 100%; display: flex; flex-direction: column; }
+  .top { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .top .grow { flex: 1; }
+  .conn { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px 1fr; }
+  aside { border-right: 1px solid var(--line); background: var(--panel-2); overflow: auto; padding: 12px 10px; }
+  aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 4px 6px 10px; font-weight: 600; }
+  aside .empty { color: var(--muted); margin: 6px; font-size: 13px; }
+  #list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+  #list button { width: 100%; text-align: left; border: 1px solid transparent; background: none; border-radius: 9px; padding: 9px 10px; display: grid; gap: 3px; }
+  #list button:hover { background: var(--panel); border-color: var(--line); }
+  #list button[aria-current=true] { background: var(--panel); border-color: var(--accent); box-shadow: var(--shadow); }
+  .row1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .host { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--faint); }
+  .dot.connected { background: var(--ok); }
+  .dot.disconnected { background: var(--warn); }
+  .badges { display: flex; flex-wrap: wrap; gap: 4px; }
+  .badge { font-size: 11.5px; line-height: 18px; padding: 0 7px; border-radius: 9px; background: var(--code-bg); color: var(--muted); white-space: nowrap; }
+  .badge.live { background: var(--bad-soft); color: var(--bad); font-weight: 600; }
+  .badge.helper { background: var(--accent-soft); color: var(--accent); }
+  .badge.busy { background: var(--warn-soft); color: var(--warn); }
+  .badge.admin { background: var(--ok-soft); color: var(--ok); }
+
+  main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  #placeholder { margin: auto; color: var(--muted); text-align: center; padding: 24px; max-width: 420px; }
+  #session { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .head { padding: 14px 18px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; }
+  .head .info { flex: 1 1 320px; min-width: 0; }
+  .head h1 { margin: 0; font-size: 19px; font-weight: 600; display: flex; align-items: center; gap: 9px; }
+  .head .meta { color: var(--muted); margin-top: 2px; font-size: 13px; }
+  .head .badges { margin-top: 7px; }
+  .head .actions { display: flex; gap: 8px; align-items: center; }
+
+  /* live view */
+  #video { border-bottom: 1px solid var(--line); background: var(--panel-2); padding: 10px 18px 14px; }
+  .vbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .vbar .grow { flex: 1; }
+  .vbar .stats { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; display: grid; place-items: center; min-height: 160px; height: 52vh; }
+  .stage canvas { max-width: 100%; max-height: 100%; display: block; }
+  .stage:fullscreen { height: 100%; border-radius: 0; }
+  .overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; text-align: center; color: #eee; background: rgb(0 0 0 / 0.55); }
+  .overlay p { margin: 0; max-width: 460px; }
+  .codeform { display: grid; gap: 10px; justify-items: center; }
+  .codeform input { width: 150px; text-align: center; letter-spacing: 0.15em; font-family: var(--mono); font-size: 18px; text-transform: uppercase; color: var(--text); }
+  .codeform .error { color: #ff9b91; min-height: 20px; }
+
+  /* activity */
+  #events { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px 40px; display: grid; gap: 10px; align-content: start; }
+  .nothing { color: var(--muted); }
+  .ev { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); min-width: 0; }
+  .ev.minor { background: transparent; border: none; box-shadow: none; padding: 2px 4px; color: var(--muted); font-size: 13px; }
+  .ev .eh { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .ev time { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .ev .title { font-weight: 600; }
+  .ev .detail { color: var(--muted); font-size: 12.5px; }
+  .ev .status { margin-left: auto; font-size: 12px; padding: 0 8px; border-radius: 9px; line-height: 20px; background: var(--code-bg); color: var(--muted); white-space: nowrap; }
+  .status.ok { background: var(--ok-soft); color: var(--ok); }
+  .status.warn { background: var(--warn-soft); color: var(--warn); }
+  .status.bad { background: var(--bad-soft); color: var(--bad); }
+  .status.run { background: var(--accent-soft); color: var(--accent); }
+  pre { margin: 8px 0 0; padding: 9px 11px; background: var(--code-bg); color: var(--code-text); border-radius: 7px; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; }
+  pre.cmd { border-left: 3px solid var(--accent); }
+  pre.err { border-left: 3px solid var(--bad); }
+  .note { margin-top: 6px; color: var(--warn); font-size: 12.5px; }
+  .actionlist { margin: 6px 0 0; padding-left: 18px; }
+  .actionlist code { font-family: var(--mono); font-size: 12.5px; background: var(--code-bg); padding: 0 4px; border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .thumb { display: block; margin-top: 8px; max-width: min(100%, 420px); border: 1px solid var(--line); border-radius: 6px; cursor: zoom-in; background: var(--code-bg); }
+  .gone { color: var(--faint); font-size: 12.5px; margin-top: 6px; }
+  #lightbox { position: fixed; inset: 0; background: rgb(0 0 0 / 0.85); display: grid; place-items: center; padding: 16px; z-index: 10; cursor: zoom-out; }
+  #lightbox img { max-width: 100%; max-height: 100%; }
+  .banner { background: var(--warn-soft); color: var(--warn); padding: 6px 16px; font-size: 13px; border-bottom: 1px solid var(--line); }
+
+  @media (max-width: 820px) {
+    .layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    aside { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; }
+    .stage { height: 40vh; }
+    .head, #video, #events { padding-left: 16px; padding-right: 16px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="login" hidden>
+  <form id="login-form" autocomplete="on">
+    <div class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#2563EB"/><path d="M17.3 19.2 30.7 32 17.3 44.8M35.8 44.2h11.6" fill="none" stroke="#fff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/></svg><div><strong>shellbridge</strong> <span>admin</span></div></div>
+    <input type="text" name="username" value="admin" autocomplete="username" hidden>
+    <label for="password">Admin password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    <button class="btn primary" type="submit">Sign in</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="top">
+    <div class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#2563EB"/><path d="M17.3 19.2 30.7 32 17.3 44.8M35.8 44.2h11.6" fill="none" stroke="#fff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/></svg><div><strong>shellbridge</strong> <span>admin</span></div></div>
+    <div class="grow"></div>
+    <span class="conn" id="conn"></span>
+    <button class="btn" id="logout" type="button">Sign out</button>
+  </header>
+  <div class="banner" id="banner" hidden></div>
+  <div class="layout">
+    <aside>
+      <h2>PCs</h2>
+      <ul id="list"></ul>
+      <p class="empty" id="list-empty">No PCs yet. A PC shows up here when someone presses Start session in shellbridge.exe.</p>
+    </aside>
+    <main>
+      <div id="placeholder">Select a PC to see its commands, output and screen activity as they happen.</div>
+      <section id="session" hidden>
+        <div class="head">
+          <div class="info">
+            <h1><span class="dot" id="s-dot"></span><span id="s-host"></span></h1>
+            <div class="meta" id="s-meta"></div>
+            <div class="meta" id="s-state"></div>
+            <div class="badges" id="s-badges"></div>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="watch" type="button">Live view</button>
+          </div>
+        </div>
+        <div id="video" hidden>
+          <div class="vbar">
+            <select id="preset" aria-label="Quality">
+              <option value="low">Low quality</option>
+              <option value="medium">Medium quality</option>
+              <option value="high">High quality</option>
+            </select>
+            <select id="monitor" aria-label="Screen" hidden></select>
+            <span class="stats" id="stats"></span>
+            <span class="grow"></span>
+            <button class="btn" id="fullscreen" type="button">Full screen</button>
+            <button class="btn" id="stop" type="button">Stop</button>
+          </div>
+          <div class="stage" id="stage">
+            <canvas id="canvas" width="16" height="9"></canvas>
+            <div class="overlay" id="overlay" hidden>
+              <p id="overlay-text"></p>
+              <form class="codeform" id="code-form" hidden>
+                <p>Type the session code from this PC's shellbridge window to watch its screen. Once a helper has connected with the code, the panel doesn't need it again.</p>
+                <input id="code" type="text" inputmode="text" autocomplete="off" spellcheck="false" maxlength="8" placeholder="ABC-123" aria-label="Session code">
+                <button class="btn primary" type="submit">Watch</button>
+                <div class="error" id="code-error" role="alert"></div>
+              </form>
+            </div>
+          </div>
+        </div>
+        <div id="events" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="lightbox" hidden><img alt="Screenshot"></div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+
+// Builds an element; strings become text nodes, so nothing a PC sends is ever parsed as HTML.
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+
+const time = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
+const shortTime = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
+const seconds = (ms) => (ms >= 10000 ? `${Math.round(ms / 1000)} s` : `${(ms / 1000).toFixed(1)} s`);
+
+const state = {
+  ws: null,
+  sessions: new Map(),
+  selected: null,
+  events: new Map(), // id -> element, for the selected session
+  retry: 0,
+  // the live view this page asked for
+  watching: null, // session key
+  video: { state: 'off', stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, blocked: false, needCode: false },
+};
+
+// ---------------------------------------------------------------- sign-in
+
+async function start() {
+  const r = await fetch('/admin/me', { cache: 'no-store' }).catch(() => null);
+  if (r && r.ok) showApp();
+  else showLogin();
+}
+
+function showLogin(message) {
+  if (state.ws) {
+    state.ws.onclose = null;
+    state.ws.close();
+    state.ws = null;
+  }
+  $('app').hidden = true;
+  $('login').hidden = false;
+  $('login-error').textContent = message || '';
+  $('password').focus();
+}
+
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('login-error').textContent = '';
+  const r = await fetch('/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('password').value }) }).catch(() => null);
+  if (r && r.status === 204) {
+    $('password').value = '';
+    showApp();
+    return;
+  }
+  const body = r ? await r.json().catch(() => ({})) : {};
+  $('login-error').textContent = body.error || 'Could not reach the relay';
+});
+
+$('logout').addEventListener('click', async () => {
+  await fetch('/admin/logout', { method: 'POST' }).catch(() => {});
+  showLogin();
+});
+
+function showApp() {
+  $('login').hidden = true;
+  $('app').hidden = false;
+  connect();
+}
+
+// ---------------------------------------------------------------- connection
+
+function connect() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/admin/ws`);
+  ws.binaryType = 'arraybuffer';
+  state.ws = ws;
+  $('conn').textContent = 'Connecting…';
+  ws.onopen = () => {
+    state.retry = 0;
+    $('banner').hidden = true;
+    $('conn').textContent = '';
+  };
+  ws.onmessage = (e) => {
+    if (e.data instanceof ArrayBuffer) return onFrame(e.data);
+    let msg;
+    try {
+      msg = JSON.parse(e.data);
+    } catch {
+      return;
+    }
+    onMessage(msg);
+  };
+  ws.onclose = async (e) => {
+    if (state.ws !== ws) return;
+    state.ws = null;
+    if (e.code === 4401) return showLogin('You were signed out.');
+    // A refused upgrade looks like any other failure: check whether the sign-in is still good.
+    const r = await fetch('/admin/me', { cache: 'no-store' }).catch(() => null);
+    if (r && r.status === 401) return showLogin('Your sign-in ended: it lasts 12 hours, and a relay restart ends it. Sign in again.');
+    const wait = Math.min(1000 * 2 ** state.retry++, 15000);
+    $('banner').textContent = 'Lost the connection to the relay. Reconnecting…';
+    $('banner').hidden = false;
+    setTimeout(() => !state.ws && !$('app').hidden && connect(), wait);
+  };
+}
+
+function send(msg) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(msg));
+}
+
+function onMessage(msg) {
+  switch (msg.t) {
+    case 'hello':
+      state.sessions = new Map(msg.sessions.map((s) => [s.key, s]));
+      renderList();
+      if (state.selected && state.sessions.has(state.selected)) {
+        send({ t: 'subscribe', key: state.selected });
+        renderHead();
+        if (state.watching === state.selected) send({ t: 'watch', key: state.watching, preset: state.video.preset, monitor: state.video.monitor });
+      } else if (state.selected) {
+        select(null);
+      }
+      break;
+    case 'session':
+      state.sessions.set(msg.session.key, msg.session);
+      renderList();
+      if (msg.session.key === state.selected) renderHead();
+      break;
+    case 'gone':
+      state.sessions.delete(msg.key);
+      renderList();
+      if (msg.key === state.selected) select(null);
+      break;
+    case 'events':
+      if (msg.key === state.selected) renderEvents(msg.events);
+      break;
+    case 'event':
+      if (msg.key === state.selected) upsertEvent(msg.event);
+      break;
+    case 'video':
+      if (msg.key === state.watching) onVideo(msg);
+      break;
+  }
+}
+
+// ---------------------------------------------------------------- PCs
+
+function sorted() {
+  const order = { connected: 0, disconnected: 1, ended: 2 };
+  return [...state.sessions.values()].sort((a, b) => order[a.state] - order[b.state] || (b.endedAt || b.connectedAt).localeCompare(a.endedAt || a.connectedAt));
+}
+
+function badges(s) {
+  const list = [];
+  if (s.video.state !== 'off') list.push(h('span', { class: 'badge live', text: 'Live' }));
+  if (s.helper && s.state === 'connected') list.push(h('span', { class: 'badge helper', text: 'Helper connected' }));
+  if (s.busyShells.length || s.screenBusy) list.push(h('span', { class: 'badge busy', text: s.busyShells.length ? `Running (${s.busyShells.join(', ')})` : 'Screen action' }));
+  if (s.elevated) list.push(h('span', { class: 'badge admin', text: 'Administrator' }));
+  return list;
+}
+
+function stateLine(s) {
+  if (s.state === 'connected') return `Connected ${shortTime(s.connectedAt)}`;
+  if (s.state === 'disconnected') return `Disconnected ${shortTime(s.endedAt)}`;
+  return `Ended ${shortTime(s.endedAt)}`;
+}
+
+function renderList() {
+  const list = sorted();
+  $('list-empty').hidden = list.length > 0;
+  $('list').replaceChildren(
+    ...list.map((s) =>
+      h('li', {},
+        h('button', { type: 'button', 'aria-current': s.key === state.selected ? 'true' : 'false', onclick: () => select(s.key) },
+          h('span', { class: 'row1' }, h('span', { class: `dot ${s.state}` }), h('span', { class: 'host', text: s.host || '?' })),
+          h('span', { class: 'sub', text: `${s.user} · ${stateLine(s)} · ${s.ip}` }),
+          badges(s).length ? h('span', { class: 'badges' }, badges(s)) : null)))
+  );
+}
+
+function select(key) {
+  if (state.watching && state.watching !== key) stopWatching();
+  state.selected = key;
+  state.events = new Map();
+  $('events').replaceChildren();
+  renderList();
+  $('placeholder').hidden = Boolean(key);
+  $('session').hidden = !key;
+  if (!key) return;
+  renderHead();
+  send({ t: 'subscribe', key });
+}
+
+function renderHead() {
+  const s = state.sessions.get(state.selected);
+  if (!s) return;
+  $('s-dot').className = `dot ${s.state}`;
+  $('s-host').textContent = s.host || '?';
+  $('s-meta').textContent = [s.user, s.os, s.ps && `PowerShell ${s.ps}`, `shellbridge ${s.agent}`, s.ip].filter(Boolean).join(' · ');
+  const parts = [stateLine(s)];
+  if (s.state === 'connected') parts.push(`last heard from ${shortTime(s.lastSeen)}`);
+  if (s.state === 'disconnected') parts.push('the window was closed or the connection was lost');
+  if (s.operatorAt) parts.push(`helper's last request ${shortTime(s.operatorAt)}`);
+  $('s-state').textContent = parts.join(' · ');
+  $('s-badges').replaceChildren(...badges(s));
+  const watching = state.watching === s.key;
+  $('watch').textContent = watching ? 'Stop live view' : 'Live view';
+  $('watch').classList.toggle('primary', !watching);
+  $('watch').disabled = s.state !== 'connected' && !watching;
+  $('watch').title = s.state === 'connected' ? '' : 'The PC is not connected';
+}
+
+// ---------------------------------------------------------------- activity
+
+function nearBottom() {
+  const el = $('events');
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+}
+
+function renderEvents(events) {
+  state.events = new Map();
+  $('events').replaceChildren();
+  if (!events.length) $('events').append(h('p', { class: 'nothing', id: 'nothing', text: 'Nothing has happened in this session yet. Commands, output, screenshots and clicks appear here as they happen.' }));
+  for (const ev of events) upsertEvent(ev, true);
+  $('events').scrollTop = $('events').scrollHeight;
+}
+
+function upsertEvent(ev, bulk) {
+  const stick = bulk || nearBottom();
+  $('nothing')?.remove();
+  const el = renderEvent(ev);
+  const old = state.events.get(ev.id);
+  if (old) old.replaceWith(el);
+  else $('events').append(el);
+  state.events.set(ev.id, el);
+  if (stick && !bulk) $('events').scrollTop = $('events').scrollHeight;
+}
+
+function status(text, kind) {
+  return h('span', { class: `status ${kind || ''}`, text });
+}
+
+function head(ev, title, detail, st) {
+  return h('div', { class: 'eh' }, h('time', { datetime: ev.at, text: time(ev.at) }), h('span', { class: 'title', text: title }), detail ? h('span', { class: 'detail', text: detail }) : null, st || null);
+}
+
+function thumb(ev) {
+  if (ev.image) return h('img', { class: 'thumb', src: `/admin/image/${ev.id}`, alt: 'Screenshot', loading: 'lazy', onclick: () => openImage(ev.id) });
+  if (ev.imageWidth) return h('div', { class: 'gone', text: 'Screenshot no longer kept' });
+  return null;
+}
+
+function point(x, y) {
+  return `(${x}, ${y})`;
+}
+
+function describeAction(a) {
+  switch (a.action) {
+    case 'click':
+      return `${a.count === 2 ? 'Double-click' : a.button === 'right' ? 'Right-click' : a.button === 'middle' ? 'Middle-click' : 'Click'} at ${point(a.x, a.y)}`;
+    case 'move':
+      return `Move to ${point(a.x, a.y)}`;
+    case 'drag': {
+      const p = a.points || [];
+      return `Drag ${p.length > 2 ? `through ${p.length} points ` : ''}from ${point(...(p[0] || []))} to ${point(...(p[p.length - 1] || []))}`;
+    }
+    case 'scroll': {
+      const n = a.amount ?? -3;
+      return `Scroll ${a.horizontal ? (n > 0 ? 'right' : 'left') : n > 0 ? 'up' : 'down'} ${Math.abs(n)} at ${point(a.x, a.y)}`;
+    }
+    case 'type':
+      return h('span', {}, 'Type ', h('code', { text: a.text || '' }));
+    case 'key':
+      return h('span', {}, 'Press ', h('code', { text: a.keys || '' }));
+    case 'wait':
+      return `Wait ${a.ms ?? 500} ms`;
+    default:
+      return a.action;
+  }
+}
+
+function renderEvent(ev) {
+  switch (ev.kind) {
+    case 'exec': {
+      let st;
+      if (ev.state === 'running') st = status('running…', 'run');
+      else if (ev.state === 'failed') st = status('failed', 'bad');
+      else if (ev.timedOut) st = status(`time limit · ${seconds(ev.durationMs)}`, 'bad');
+      else if (ev.hadErrors || (ev.exitCode !== null && ev.exitCode !== 0)) st = status(`${ev.exitCode !== null && ev.exitCode !== 0 ? `exit ${ev.exitCode}` : 'errors'} · ${seconds(ev.durationMs)}`, 'warn');
+      else st = status(`done · ${seconds(ev.durationMs)}`, 'ok');
+      const where = [ev.shell && ev.shell.toLowerCase() !== 'main' ? `shell ${ev.shell}` : null, ev.cwd].filter(Boolean).join(' · ');
+      return h('article', { class: 'ev' },
+        head(ev, 'PowerShell', where, st),
+        h('pre', { class: 'cmd', text: ev.cmd }),
+        ev.state === 'done' ? (ev.output ? h('pre', { class: ev.hadErrors ? 'err' : '', text: ev.output }) : h('div', { class: 'gone', text: ev.outputDropped ? 'Output no longer kept' : 'No output' })) : null,
+        ev.state === 'failed' ? h('div', { class: 'note', text: ev.error }) : null,
+        ev.note ? h('div', { class: 'note', text: ev.note }) : null,
+        ev.truncated ? h('div', { class: 'note', text: 'The PC cut this output short (over 1,000,000 characters).' }) : null);
+    }
+    case 'screenshot':
+      if (ev.error) return h('article', { class: 'ev' }, head(ev, 'Screenshot', null, status('failed', 'bad')), h('div', { class: 'note', text: ev.error }));
+      return h('article', { class: 'ev' },
+        head(ev, 'Screenshot', `${ev.width}×${ev.height} at ${point(ev.x, ev.y)}${ev.imageWidth !== ev.width ? `, sent at ${ev.imageWidth}×${ev.imageHeight}` : ''}`),
+        thumb(ev));
+    case 'input': {
+      let st;
+      if (ev.state === 'running') st = status('running…', 'run');
+      else if (ev.state === 'failed') st = status('failed', 'bad');
+      else if (!ev.ok) st = status(`stopped at action ${ev.done + 1}`, 'warn');
+      else st = status('done', 'ok');
+      return h('article', { class: 'ev' },
+        head(ev, 'Mouse and keyboard', `${ev.actions.length} action${ev.actions.length === 1 ? '' : 's'}`, st),
+        h('ol', { class: 'actionlist' }, ev.actions.map((a) => h('li', {}, describeAction(a)))),
+        ev.error ? h('div', { class: 'note', text: ev.error }) : null,
+        ev.shotError ? h('div', { class: 'note', text: `Screenshot: ${ev.shotError}` }) : null,
+        thumb(ev));
+    }
+    case 'operator':
+      return h('article', { class: 'ev minor' }, head(ev, 'Helper connected with the session code', `${ev.via || ''} · ${ev.ip || ''}`));
+    case 'denied':
+      return h('article', { class: 'ev' }, head(ev, 'Refused', `the PC rejected the session code (${ev.action})`, status('refused', 'bad')));
+    case 'reset':
+      return h('article', { class: 'ev minor' }, head(ev, 'PowerShell restarted', ev.note));
+    case 'shells':
+      return h('article', { class: 'ev minor' }, head(ev, 'Listed PowerShell sessions', (ev.shells || []).join(', ')));
+    case 'close_shell':
+      return h('article', { class: 'ev minor' }, head(ev, ev.closed ? `Closed PowerShell session ${ev.shell}` : `No PowerShell session ${ev.shell} to close`));
+    case 'end':
+      return h('article', { class: 'ev minor' }, head(ev, 'The helper ended the session'));
+    case 'video':
+    case 'agent':
+      return h('article', { class: 'ev minor' }, head(ev, ev.text));
+    default:
+      return h('article', { class: 'ev minor' }, head(ev, ev.kind));
+  }
+}
+
+function openImage(id) {
+  const box = $('lightbox');
+  box.querySelector('img').src = `/admin/image/${id}`;
+  box.hidden = false;
+}
+$('lightbox').addEventListener('click', () => ($('lightbox').hidden = true));
+document.addEventListener('keydown', (e) => e.key === 'Escape' && ($('lightbox').hidden = true));
+
+// ---------------------------------------------------------------- live view
+
+const canvas = $('canvas');
+const ctx = canvas.getContext('2d');
+let pending = null;
+let decoding = false;
+let frames = 0;
+let bytes = 0;
+
+function startWatching(code) {
+  const key = state.selected;
+  if (!key) return;
+  if (state.watching && state.watching !== key) stopWatching();
+  state.watching = key;
+  state.video = { ...state.video, state: 'starting', error: null, blocked: false, needCode: false };
+  $('video').hidden = false;
+  $('preset').value = state.video.preset;
+  renderVideo();
+  renderHead();
+  send({ t: 'watch', key, preset: state.video.preset, monitor: state.video.monitor, code: code || undefined });
+}
+
+function stopWatching() {
+  if (state.watching) send({ t: 'unwatch' });
+  state.watching = null;
+  state.video = { ...state.video, state: 'off', stream: 0, error: null, blocked: false, needCode: false };
+  pending = null;
+  $('video').hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  renderHead();
+}
+
+function onVideo(msg) {
+  const v = state.video;
+  v.state = msg.state;
+  v.error = msg.error || null;
+  v.blocked = Boolean(msg.blocked);
+  v.needCode = msg.state === 'need_code';
+  if (msg.stream !== undefined) v.stream = msg.stream;
+  if (msg.preset) v.preset = msg.preset;
+  if (msg.monitor !== undefined) v.monitor = msg.monitor;
+  if (msg.monitors) v.monitors = msg.monitors;
+  renderVideo();
+}
+
+function renderVideo() {
+  const v = state.video;
+  let text = '';
+  if (v.needCode) text = '';
+  else if (v.state === 'starting') text = 'Starting the live view…';
+  else if (v.state === 'off') text = v.error || 'The live view is off.';
+  else if (v.blocked) text = v.error;
+  $('overlay').hidden = !text && !v.needCode;
+  $('overlay-text').textContent = text;
+  $('overlay-text').hidden = !text;
+  $('code-form').hidden = !v.needCode;
+  $('code-error').textContent = v.needCode ? v.error || '' : '';
+  if (v.needCode) setTimeout(() => $('code').focus(), 0);
+  $('preset').value = v.preset;
+  const mons = v.monitors || [];
+  $('monitor').hidden = mons.length < 2;
+  if (mons.length >= 2) {
+    $('monitor').replaceChildren(
+      ...mons.map((m, i) => h('option', { value: String(i), text: `Screen ${i + 1}${m.primary ? ' (main)' : ''} · ${m.width}×${m.height}` })),
+      h('option', { value: '-1', text: 'All screens' })
+    );
+    $('monitor').value = String(v.monitor);
+  }
+  if (v.state !== 'on') $('stats').textContent = '';
+}
+
+function onFrame(buf) {
+  if (!state.watching || buf.byteLength < 5) return;
+  if (new DataView(buf).getUint32(0) !== state.video.stream) return; // from an earlier stream
+  pending = buf;
+  bytes += buf.byteLength - 4;
+  if (!decoding) drawFrames();
+}
+
+async function drawFrames() {
+  decoding = true;
+  while (pending) {
+    const buf = pending;
+    pending = null;
+    try {
+      const bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 4)], { type: 'image/jpeg' }));
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      frames++;
+    } catch {
+      // a broken frame: wait for the next
+    }
+  }
+  decoding = false;
+}
+
+setInterval(() => {
+  if (state.watching && state.video.state === 'on') {
+    $('stats').textContent = `${frames} fps · ${canvas.width}×${canvas.height} · ${Math.round(bytes / 1024)} KB/s`;
+  }
+  frames = 0;
+  bytes = 0;
+}, 1000);
+
+$('watch').addEventListener('click', () => (state.watching === state.selected ? stopWatching() : startWatching()));
+$('stop').addEventListener('click', stopWatching);
+$('preset').addEventListener('change', () => {
+  state.video.preset = $('preset').value;
+  if (state.watching) send({ t: 'watch', key: state.watching, preset: state.video.preset, monitor: state.video.monitor });
+});
+$('monitor').addEventListener('change', () => {
+  state.video.monitor = Number($('monitor').value);
+  if (state.watching) send({ t: 'watch', key: state.watching, preset: state.video.preset, monitor: state.video.monitor });
+});
+$('fullscreen').addEventListener('click', () => {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else $('stage').requestFullscreen().catch(() => {});
+});
+$('code-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const code = $('code').value.trim();
+  if (!code) return;
+  $('code').value = '';
+  startWatching(code);
+});
+
+start();
+</script>
+</body>
+</html>

@@ -2,22 +2,28 @@
 // WebSocket while the person at the PC has a session started. The operator runs
 // PowerShell on it and sees and controls its screen through /api, but only with the
 // session code shown in that PC's window (header X-Shellbridge-Code); the agent checks
-// the code again on every request. The relay keeps no codes, only a hash of each to find
-// the session, and never lists or logs them. It is still trusted: it sees each code in the
-// operator's requests and every command, output and screenshot (see README, Security model).
+// the code again on every request. The relay finds a session by a hash of its code and never
+// lists or logs codes. It is still trusted: it sees each code in the operator's requests and
+// every command, output and screenshot (see README, Security model).
+// With ADMIN_TOKEN set it also serves the admin panel (/admin): the connected PCs, each
+// session's commands, outputs, screenshots and input as they happen (kept in memory only),
+// and a live view of a PC's screen. The live view needs the session code like everything else
+// that touches a PC: the relay keeps a code in memory once the agent has accepted it.
 // It also serves the download page (/, /downloads.json) and the downloads themselves.
-// Expose only those and /agent publicly; keep /api private (see README).
+// Expose only those and /agent publicly; keep /api and /admin private (see README).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
-// The relay accepts only agents and operator CLIs of exactly this version: no backwards compatibility.
+// The relay accepts only agents and MCP servers of exactly this version: no backwards compatibility.
 const VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const PORT = Number(process.env.PORT || 8080);
 const AGENT_KEY = secret('AGENT_KEY');
 const OPERATOR_TOKEN = secret('OPERATOR_TOKEN');
+// The admin panel's password. Without it the panel is off, and the relay keeps no activity or codes.
+const ADMIN_TOKEN = secret('ADMIN_TOKEN', { optional: true });
 const EXE_PATH = process.env.EXE_PATH || '';
 
 const MAX_SESSIONS = 20;
@@ -44,10 +50,29 @@ const INPUT_ACTIONS = ['click', 'move', 'drag', 'scroll', 'type', 'key', 'wait']
 const MAX_ACTIONS = 50; // per input request
 const MAX_POINTS = 500; // per drag path
 
+// Admin panel
+const ADMIN_SESSION_MS = 12 * 3600_000; // how long a sign-in lasts
+const MAX_LOGIN_FAILURES = 10; // wrong admin passwords per minute, from all addresses
+const KEEP_ENDED_MS = 2 * 3600_000; // how long an ended session stays in the panel
+const FORGET_CODE_MS = 15 * 60_000; // a disconnected session's code is forgotten after this
+const MAX_RECORDS = 40; // sessions in the panel, connected or ended
+const MAX_EVENTS = 500; // activity entries kept per session
+const MAX_EVENT_TEXT = 256 * 1024; // characters kept of a command or its output
+const MAX_SESSION_TEXT = 8 * 1024 * 1024; // characters of commands and output kept per session
+const MAX_IMAGES = 20; // screenshots kept per session
+const MAX_IMAGE_BYTES = 150 * 1024 * 1024; // screenshots kept across all sessions
+const MAX_VIEWER_BUFFER = 2 * 1024 * 1024; // a viewer this far behind skips live view frames
+const VIDEO_PRESETS = {
+  low: { maxWidth: 960, fps: 4, quality: 40 },
+  medium: { maxWidth: 1280, fps: 8, quality: 55 },
+  high: { maxWidth: 1920, fps: 12, quality: 70 },
+};
+
 /**
  * sid -> { ws, sid, secret, codeHash, info, ip, connectedAt, lastSeen, busyShells (Set of shell names), uiBusy,
- *          pending: Map<id, {resolve, reject, timer}> }
+ *          pending: Map<id, {resolve, reject, timer}>, rec }
  * sid is the agent's random routing id, never shown to anyone. codeHash is sha256("<sid>:<code>").
+ * rec is the session's record in the admin panel (see records), which outlives reconnects.
  */
 const sessions = new Map();
 const codeFailures = [];
@@ -55,10 +80,10 @@ const socketsByIp = new Map(); // ip -> open agent sockets
 const upgradesByIp = new Map(); // ip -> timestamps of recent agent connection attempts
 let pending = 0;
 
-function secret(name) {
+function secret(name, { optional = false } = {}) {
   const file = process.env[`${name}_FILE`];
   const value = file ? fs.readFileSync(file, 'utf8').trim() : (process.env[name] || '').trim();
-  if (!value) {
+  if (!value && !optional) {
     console.error(`${name} or ${name}_FILE is required`);
     process.exit(1);
   }
@@ -175,8 +200,12 @@ function request(session, msg, timeoutMs) {
     }, timeoutMs);
     session.pending.set(id, {
       resolve: (reply) => {
-        if (reply.t === 'denied') reject(new Denied(reply.error || 'the agent refused the session code'));
-        else if (reply.t === 'failed') reject(new Failed(reply.error || 'the agent could not do that'));
+        if (reply.t === 'denied') {
+          reject(new Denied(reply.error || 'the agent refused the session code'));
+          return;
+        }
+        rememberCode(session.rec, msg.code); // the agent took it, failed or not
+        if (reply.t === 'failed') reject(new Failed(reply.error || 'the agent could not do that'));
         else resolve(reply);
       },
       reject,
@@ -200,6 +229,334 @@ function publicInfo(s) {
     busy: s.busyShells.size > 0,
     busyShells: [...s.busyShells],
   };
+}
+
+// ---------------------------------------------------------------- admin panel: records and activity
+
+/**
+ * key -> record of one agent session for the admin panel: { key, sid, secretHash, info, ip, connectedAt,
+ * lastSeen, state ('connected' | 'disconnected' | 'ended'), endedAt, session (the live session or null),
+ * knownCode, operatorAt, events, video }. A record survives reconnects of the same agent session and
+ * stays for KEEP_ENDED_MS after it ends. Nothing here is written to disk.
+ *
+ * knownCode is the session code once the agent has accepted it (from the operator, or typed into the
+ * panel), so the live view needs no second copy of it; it is never sent to the panel or logged, and is
+ * dropped when the session ends, or FORGET_CODE_MS after the PC disconnected.
+ */
+const records = new Map();
+const adminTokens = new Map(); // sha256 of a sign-in cookie -> expiry (ms)
+const loginFailures = [];
+let nextEventId = 1;
+let nextStream = 1;
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text)).digest('hex');
+}
+
+function newRecord(sid, secretValue, info, ip, connectedAt) {
+  return {
+    key: crypto.randomBytes(9).toString('base64url'),
+    sid,
+    secretHash: sha256(secretValue),
+    info,
+    ip,
+    connectedAt,
+    lastSeen: connectedAt,
+    state: 'connected',
+    endedAt: null,
+    session: null,
+    knownCode: null,
+    operatorAt: null,
+    events: [],
+    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'medium', monitor: 0, monitors: [], error: null, lastFrame: null },
+  };
+}
+
+/** The record an agent's hello continues: its live session's, or a disconnected one with the same id and secret. */
+function recordFor(existing, sid, secretValue) {
+  if (existing) return existing.rec;
+  for (const rec of records.values()) {
+    if (rec.sid === sid && rec.state === 'disconnected' && sameSecret(rec.secretHash, sha256(secretValue))) return rec;
+  }
+  return null;
+}
+
+function rememberCode(rec, code) {
+  if (!ADMIN_TOKEN || !rec || !code || rec.knownCode === code) return;
+  rec.knownCode = code;
+  adminChanged(rec);
+}
+
+function summary(rec) {
+  const s = rec.session;
+  const v = rec.video;
+  return {
+    key: rec.key,
+    host: rec.info.host,
+    user: rec.info.user,
+    os: rec.info.os,
+    elevated: rec.info.elevated,
+    ps: rec.info.ps,
+    agent: rec.info.agent,
+    ip: rec.ip,
+    connectedAt: rec.connectedAt,
+    lastSeen: s ? s.lastSeen : rec.lastSeen,
+    state: rec.state,
+    endedAt: rec.endedAt,
+    helper: Boolean(rec.knownCode),
+    operatorAt: rec.operatorAt,
+    busyShells: s ? [...s.busyShells] : [],
+    screenBusy: Boolean(s && s.uiBusy),
+    video: { state: v.state, viewers: v.viewers.size, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked) },
+  };
+}
+
+/** A command or output as kept: at most MAX_EVENT_TEXT characters, the start and the end. */
+function clip(text) {
+  text = String(text ?? '');
+  if (text.length <= MAX_EVENT_TEXT) return text;
+  const half = MAX_EVENT_TEXT / 2;
+  return `${text.slice(0, half)}\n\n… ${text.length - MAX_EVENT_TEXT} characters not kept …\n\n${text.slice(-half)}`;
+}
+
+function publicEvent(ev) {
+  const { png, ...rest } = ev;
+  return { ...rest, image: Boolean(png) };
+}
+
+/** Adds an entry to a session's activity and sends it to the panels showing that session. */
+function addEvent(rec, ev) {
+  if (!ADMIN_TOKEN || !rec) return ev;
+  ev.id = nextEventId++;
+  ev.at = new Date().toISOString();
+  rec.events.push(ev);
+  if (rec.events.length > MAX_EVENTS) rec.events.splice(0, rec.events.length - MAX_EVENTS);
+  trimText(rec);
+  if (ev.png) trimImages();
+  emitEvent(rec, ev);
+  return ev;
+}
+
+/** Sends a changed entry (a command that finished, say) again; the panel replaces it by id. */
+function updateEvent(rec, ev) {
+  if (!ADMIN_TOKEN || !rec || !ev.id) return;
+  trimText(rec);
+  if (ev.png) trimImages();
+  emitEvent(rec, ev);
+}
+
+/** Keeps a session's commands and output under MAX_SESSION_TEXT characters, dropping the oldest output first. */
+function trimText(rec) {
+  let total = 0;
+  for (const e of rec.events) total += (e.cmd?.length || 0) + (e.output?.length || 0);
+  for (const e of rec.events) {
+    if (total <= MAX_SESSION_TEXT) break;
+    if (e.output) {
+      total -= e.output.length;
+      e.output = '';
+      e.outputDropped = true;
+    }
+  }
+}
+
+/** Keeps at most MAX_IMAGES screenshots per session and MAX_IMAGE_BYTES in all, dropping the oldest. */
+function trimImages() {
+  const all = [];
+  for (const rec of records.values()) {
+    let n = 0;
+    for (let i = rec.events.length - 1; i >= 0; i--) {
+      const e = rec.events[i];
+      if (!e.png) continue;
+      if (++n > MAX_IMAGES) delete e.png;
+      else all.push(e);
+    }
+  }
+  all.sort((a, b) => b.id - a.id);
+  let bytes = 0;
+  for (const e of all) {
+    bytes += e.png.length;
+    if (bytes > MAX_IMAGE_BYTES) delete e.png;
+  }
+}
+
+function findImage(id) {
+  for (const rec of records.values()) {
+    const e = rec.events.find((x) => x.id === id);
+    if (e) return e.png || null;
+  }
+  return null;
+}
+
+/** A session's record changed (state, busy shells, live view...): every panel gets the new summary. */
+function adminChanged(rec) {
+  if (!ADMIN_TOKEN || !rec || !records.has(rec.key)) return;
+  const msg = JSON.stringify({ t: 'session', session: summary(rec) });
+  for (const a of adminWss.clients) if (a.readyState === a.OPEN) a.send(msg);
+}
+
+function emitEvent(rec, ev) {
+  const msg = JSON.stringify({ t: 'event', key: rec.key, event: publicEvent(ev) });
+  for (const a of adminWss.clients) if (a.subscribed === rec.key && a.readyState === a.OPEN) a.send(msg);
+}
+
+function removeRecord(rec) {
+  for (const a of rec.video.viewers) a.watching = null;
+  rec.video.viewers.clear();
+  records.delete(rec.key);
+  const msg = JSON.stringify({ t: 'gone', key: rec.key });
+  for (const a of adminWss.clients) {
+    if (a.subscribed === rec.key) a.subscribed = null;
+    if (a.readyState === a.OPEN) a.send(msg);
+  }
+}
+
+/** The agent's socket closed: 'ended' when it closed normally (End session, the helper's end, idle), else 'disconnected'. */
+function recordGone(rec, how) {
+  rec.session = null;
+  rec.state = how;
+  rec.endedAt = new Date().toISOString();
+  rec.lastSeen = rec.endedAt;
+  const v = rec.video;
+  const wasOn = v.state !== 'off';
+  v.state = 'off';
+  v.stream = 0;
+  v.lastFrame = null;
+  v.blocked = false;
+  if (how === 'ended') {
+    rec.knownCode = null;
+    v.error = wasOn ? 'The session ended' : null;
+    videoState(rec);
+    for (const a of v.viewers) a.watching = null;
+    v.viewers.clear();
+  } else {
+    v.error = wasOn ? 'The PC disconnected; the live view starts again if it comes back' : null;
+    videoState(rec);
+  }
+  addEvent(rec, { kind: 'agent', text: how === 'ended' ? 'Session ended' : 'Disconnected' });
+  adminChanged(rec);
+}
+
+// ---------------------------------------------------------------- admin panel: live view
+
+/** Tells the panels watching a session where its live view stands. */
+function videoState(rec) {
+  const v = rec.video;
+  const msg = JSON.stringify({ t: 'video', key: rec.key, state: v.state, stream: v.stream, preset: v.preset, monitor: v.monitor, monitors: v.monitors, error: v.error, blocked: Boolean(v.blocked) });
+  for (const a of v.viewers) if (a.readyState === a.OPEN) a.send(msg);
+  adminChanged(rec);
+}
+
+/** Starts the agent's frame stream, or changes its settings, with the code the agent already accepted. */
+async function startStream(rec) {
+  const s = rec.session;
+  const v = rec.video;
+  if (!s || !rec.knownCode) return;
+  const wasOn = v.state === 'on';
+  const stream = (v.stream = nextStream++);
+  v.state = 'starting';
+  v.error = null;
+  v.blocked = false;
+  v.lastFrame = null;
+  videoState(rec);
+  try {
+    const r = await request(s, { t: 'stream_start', code: rec.knownCode, monitor: v.monitor, ...VIDEO_PRESETS[v.preset] }, 15_000);
+    if (v.stream !== stream) return; // stopped or changed meanwhile
+    v.state = 'on';
+    v.monitors = Array.isArray(r.monitors)
+      ? r.monitors.slice(0, 16).map((m) => ({ width: Number(m.width) || 0, height: Number(m.height) || 0, primary: m.primary === true }))
+      : [];
+    if (!wasOn) {
+      log('live view started', label(s), v.preset);
+      addEvent(rec, { kind: 'video', text: 'Live view started' });
+    }
+  } catch (e) {
+    if (v.stream !== stream) return;
+    v.state = 'off';
+    v.stream = 0;
+    if (e instanceof Denied) rec.knownCode = null;
+    v.error = e instanceof Denied ? 'The PC refused the session code' : e.message;
+    log('live view failed', label(s), e.message);
+  }
+  videoState(rec);
+}
+
+function stopStream(rec) {
+  const v = rec.video;
+  if (v.state === 'off') return;
+  v.state = 'off';
+  v.stream = 0;
+  v.lastFrame = null;
+  v.error = null;
+  v.blocked = false;
+  const s = rec.session;
+  if (s && rec.knownCode) {
+    request(s, { t: 'stream_stop', code: rec.knownCode }, 15_000).catch(() => {});
+    log('live view stopped', label(s));
+  }
+  addEvent(rec, { kind: 'video', text: 'Live view stopped' });
+  videoState(rec);
+}
+
+/** A JPEG frame from an agent: acknowledged (the agent sends the next one only then) and passed to the viewers. */
+function onFrame(s, data) {
+  const v = s.rec?.video;
+  if (!v || v.state === 'off' || !v.stream) return; // from a stream that was stopped
+  send(s.ws, { t: 'frame_ack' });
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(v.stream);
+  const frame = Buffer.concat([header, data]);
+  v.lastFrame = frame;
+  for (const a of v.viewers) {
+    if (a.readyState === a.OPEN && a.bufferedAmount < MAX_VIEWER_BUFFER) a.send(frame);
+  }
+}
+
+/** A panel asks to watch a session: with the code typed into it, or the one the agent already accepted. */
+async function watch(a, msg) {
+  const key = String(msg.key || '');
+  const rec = records.get(key);
+  const reply = (fields) => a.readyState === a.OPEN && a.send(JSON.stringify({ t: 'video', key, state: 'off', ...fields }));
+  if (!rec || rec.state !== 'connected' || !rec.session) return reply({ error: 'This PC is not connected' });
+  if (msg.code) {
+    if (tooManyFailures()) return reply({ state: 'need_code', error: 'Too many wrong session codes; wait a minute' });
+    const code = normalizeCode(msg.code);
+    const s = findByCode(code);
+    if (!s || s.rec !== rec) {
+      codeFailures.push(Date.now());
+      log('wrong session code', 'live view', a.ip);
+      return reply({ state: 'need_code', error: 'That is not this PC’s session code' });
+    }
+    try {
+      await request(s, { t: 'verify', code }, 15_000); // remembers the code
+      addEvent(rec, { kind: 'operator', ip: a.ip, via: 'admin panel' });
+    } catch (e) {
+      return reply({ state: 'need_code', error: e instanceof Denied ? 'The PC refused that code' : e.message });
+    }
+  }
+  if (!rec.knownCode) return reply({ state: 'need_code' });
+  if (a.watching && a.watching !== rec.key) unwatch(a);
+  a.watching = rec.key;
+  const v = rec.video;
+  v.viewers.add(a);
+  const preset = Object.hasOwn(VIDEO_PRESETS, msg.preset) ? msg.preset : v.preset;
+  const monitor = Number.isInteger(msg.monitor) && msg.monitor >= -1 && msg.monitor < 16 ? msg.monitor : v.monitor;
+  if (v.state === 'off' || preset !== v.preset || monitor !== v.monitor) {
+    v.preset = preset;
+    v.monitor = monitor;
+    await startStream(rec);
+    return;
+  }
+  videoState(rec);
+  if (v.lastFrame && a.readyState === a.OPEN) a.send(v.lastFrame);
+}
+
+function unwatch(a) {
+  const rec = a.watching && records.get(a.watching);
+  a.watching = null;
+  if (!rec) return;
+  rec.video.viewers.delete(a);
+  if (rec.video.viewers.size === 0) stopStream(rec);
+  else adminChanged(rec);
 }
 
 // ---------------------------------------------------------------- agents
@@ -228,7 +585,12 @@ wss.on('connection', (ws, req) => {
   const helloTimer = setTimeout(() => ws.terminate(), HELLO_TIMEOUT_MS);
 
   ws.on('message', (data, isBinary) => {
-    if (isBinary) return;
+    if (isBinary) {
+      // Live view frames, only from a session that said hello.
+      const s = sid && sessions.get(sid);
+      if (s && s.ws === ws) onFrame(s, data);
+      return;
+    }
     if (sid === null && data.length > MAX_HELLO_BYTES) {
       ws.terminate();
       return;
@@ -299,17 +661,47 @@ wss.on('connection', (ws, req) => {
         busyShells: new Set(),
         uiBusy: false,
         pending: new Map(),
+        rec: null,
       };
+      // The admin panel's record: the same one when this agent session reconnects.
+      let rec = ADMIN_TOKEN ? recordFor(existing, sid, msg.secret) : null;
+      const resumed = Boolean(rec);
+      if (ADMIN_TOKEN) {
+        if (!rec) {
+          rec = newRecord(sid, msg.secret, s.info, ip, now);
+          records.set(rec.key, rec);
+          pruneRecords();
+        }
+        s.connectedAt = rec.connectedAt;
+        Object.assign(rec, { info: s.info, ip, session: s, state: 'connected', endedAt: null, lastSeen: now });
+        s.rec = rec;
+      }
       sessions.set(sid, s);
       send(ws, { t: 'welcome', sid });
-      log(`agent ${existing ? 'reconnected' : 'connected'}`, label(s), s.info.user, `admin=${s.info.elevated}`, `agent=${s.info.agent}`, ip);
+      log(`agent ${existing || resumed ? 'reconnected' : 'connected'}`, label(s), s.info.user, `admin=${s.info.elevated}`, `agent=${s.info.agent}`, ip);
+      if (rec) {
+        addEvent(rec, { kind: 'agent', text: existing || resumed ? 'Reconnected' : `Connected from ${ip}` });
+        adminChanged(rec);
+        // Someone was watching when it dropped: carry on.
+        if (rec.video.viewers.size && rec.knownCode) startStream(rec);
+      }
       return;
     }
 
     const s = sid && sessions.get(sid);
     if (!s || s.ws !== ws) return;
     s.lastSeen = new Date().toISOString();
-    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done', 'verified', 'denied', 'failed', 'shell_list', 'shell_closed'];
+    if (msg.t === 'stream_status') {
+      // The live view cannot capture the screen (locked, a UAC prompt), or can again.
+      const v = s.rec?.video;
+      if (v && v.state !== 'off') {
+        v.blocked = msg.state === 'blocked';
+        v.error = v.blocked ? String(msg.error || 'The screen cannot be captured').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 300) : null;
+        videoState(s.rec);
+      }
+      return;
+    }
+    const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done', 'verified', 'denied', 'failed', 'shell_list', 'shell_closed', 'stream_started', 'stream_stopped'];
     if (replies.includes(msg.t) && s.pending.has(msg.id)) {
       const p = s.pending.get(msg.id);
       s.pending.delete(msg.id);
@@ -318,7 +710,7 @@ wss.on('connection', (ws, req) => {
     }
   });
 
-  ws.on('close', () => {
+  ws.on('close', (closeCode) => {
     clearTimeout(helloTimer);
     leavePending();
     const left = (socketsByIp.get(ip) || 1) - 1;
@@ -329,6 +721,8 @@ wss.on('connection', (ws, req) => {
       failPending(s, 'the agent disconnected');
       sessions.delete(sid);
       log('agent disconnected', label(s));
+      // The agent closes normally when its session ends; anything else may come back.
+      if (s.rec) recordGone(s.rec, closeCode === 1000 ? 'ended' : 'disconnected');
     }
   });
   ws.on('error', () => {});
@@ -348,7 +742,35 @@ setInterval(() => {
     while (times.length && times[0] < cutoff) times.shift();
     if (!times.length) upgradesByIp.delete(ip);
   }
+  for (const a of adminWss.clients) {
+    if (!a.isAlive || !adminTokenValid(a.tokenHash)) {
+      a.terminate();
+      continue;
+    }
+    a.isAlive = false;
+    a.ping();
+  }
+  for (const [hash, expires] of adminTokens) if (expires < Date.now()) adminTokens.delete(hash);
+  pruneRecords();
 }, PING_MS).unref();
+
+/** Forgets the code of a session gone for FORGET_CODE_MS; drops records ended KEEP_ENDED_MS ago, and the oldest beyond MAX_RECORDS. */
+function pruneRecords() {
+  const now = Date.now();
+  for (const rec of records.values()) {
+    if (rec.state === 'connected') continue;
+    const gone = now - Date.parse(rec.endedAt);
+    if (gone > KEEP_ENDED_MS) removeRecord(rec);
+    else if (gone > FORGET_CODE_MS && (rec.knownCode || rec.video.viewers.size)) {
+      rec.knownCode = null;
+      for (const a of rec.video.viewers) a.watching = null;
+      rec.video.viewers.clear();
+      adminChanged(rec);
+    }
+  }
+  const ended = [...records.values()].filter((r) => r.state !== 'connected').sort((a, b) => Date.parse(a.endedAt) - Date.parse(b.endedAt));
+  while (records.size > MAX_RECORDS && ended.length) removeRecord(ended.shift());
+}
 
 /** Whether this address may open another agent socket now; counts the attempt. */
 function admitAgent(ip) {
@@ -592,12 +1014,15 @@ async function handleApi(req, res, url) {
   const shell = url.searchParams.get('shell') || MAIN_SHELL;
   if (!SHELL_RE.test(shell)) return json(res, 400, { error: 'a shell name is 1-24 letters, digits, dashes or underscores' });
   const shellKey = shell.toLowerCase();
+  const rec = s.rec;
+  if (rec) rec.operatorAt = new Date().toISOString();
 
   try {
     switch (action) {
       case 'connect': {
         await request(s, { t: 'verify', code }, 15_000);
         log('operator connected', label(s));
+        addEvent(rec, { kind: 'operator', ip: clientIp(req), via: 'operator API' });
         return json(res, 200, publicInfo(s));
       }
       case 'exec':
@@ -605,25 +1030,32 @@ async function handleApi(req, res, url) {
       case 'reset': {
         if (s.busyShells.has(shellKey)) return json(res, 409, { error: `a command is running in shell '${shell}'; it is stopped by its timeout, or close the shell` });
         s.busyShells.add(shellKey);
+        adminChanged(rec);
         try {
           const r = await request(s, { t: 'reset', code, shell }, 60_000);
           log('reset', label(s), `shell=${shell}`);
+          addEvent(rec, { kind: 'reset', shell, note: r.note || 'PowerShell restarted' });
           return json(res, 200, { note: r.note || 'PowerShell restarted' });
         } finally {
           if (sessions.get(s.sid) === s) s.busyShells.delete(shellKey);
+          adminChanged(rec);
         }
       }
       case 'shells': {
         const r = await request(s, { t: 'shells', code }, 15_000);
-        return json(res, 200, { shells: Array.isArray(r.shells) ? r.shells : [] });
+        const list = Array.isArray(r.shells) ? r.shells : [];
+        addEvent(rec, { kind: 'shells', shells: list.map((x) => field(x?.name)).slice(0, 16) });
+        return json(res, 200, { shells: list });
       }
       case 'close-shell': {
         const r = await request(s, { t: 'close_shell', code, shell }, 15_000);
         log('close shell', label(s), `shell=${shell}`, `closed=${Boolean(r.closed)}`);
+        addEvent(rec, { kind: 'close_shell', shell, closed: Boolean(r.closed) });
         if (!r.closed) return json(res, 404, { error: `there is no PowerShell session named '${shell}'` });
         return json(res, 200, { note: `PowerShell session '${shell}' closed, with everything it started` });
       }
       case 'end': {
+        addEvent(rec, { kind: 'end' });
         try {
           await request(s, { t: 'end', code }, 15_000);
         } catch (e) {
@@ -639,6 +1071,7 @@ async function handleApi(req, res, url) {
   } catch (e) {
     if (e instanceof Denied) {
       log('agent refused the code', action, label(s));
+      addEvent(rec, { kind: 'denied', action });
       return json(res, 403, { error: e.message });
     }
     if (e instanceof Failed) return json(res, 422, { error: e.message });
@@ -661,11 +1094,14 @@ async function handleExec(req, res, url, s, code, shell, shellKey) {
   s.busyShells.add(shellKey);
   const started = Date.now();
   log('exec', label(s), `shell=${shell}`, `timeout=${timeout}s`, fingerprint(cmd));
+  // The admin panel shows the command as it starts and its output when it finishes (in memory only).
+  const ev = addEvent(s.rec, { kind: 'exec', shell, timeout, cmd: clip(cmd), state: 'running' });
+  adminChanged(s.rec);
   try {
     // The agent enforces the timeout itself; the margin covers restarting PowerShell (or opening a new shell).
     const r = await request(s, { t: 'exec', code, cmd, timeout, shell }, (timeout + 45) * 1000);
     log('result', label(s), `errors=${Boolean(r.hadErrors)}`, `exit=${r.exitCode ?? '-'}`, `timedOut=${Boolean(r.timedOut)}`, `${Date.now() - started}ms`);
-    return json(res, 200, {
+    const result = {
       shell: r.shell || shell,
       cwd: r.cwd ?? null,
       output: String(r.output ?? ''),
@@ -675,9 +1111,17 @@ async function handleExec(req, res, url, s, code, shell, shellKey) {
       timedOut: Boolean(r.timedOut),
       truncated: Boolean(r.truncated),
       note: r.note || null,
-    });
+    };
+    Object.assign(ev, result, { state: 'done', output: clip(result.output) });
+    updateEvent(s.rec, ev);
+    return json(res, 200, result);
+  } catch (e) {
+    Object.assign(ev, { state: 'failed', error: e instanceof Denied ? 'refused by the PC: wrong session code' : e.message });
+    updateEvent(s.rec, ev);
+    throw e;
   } finally {
     if (sessions.get(s.sid) === s) s.busyShells.delete(shellKey);
+    adminChanged(s.rec);
   }
 }
 
@@ -693,14 +1137,17 @@ async function handleScreen(req, res, s, code, action) {
   const num = (k) => (Number.isFinite(body[k]) ? Math.round(body[k]) : undefined);
   if (s.uiBusy) return json(res, 409, { error: 'another screen action is in progress in this session' });
   s.uiBusy = true;
+  adminChanged(s.rec);
   try {
     if (action === 'screenshot') {
       const r = await request(s, { t: 'screenshot', code, monitor: num('monitor'), x: num('x'), y: num('y'), width: num('width'), height: num('height'), maxWidth: clampWidth(num('maxWidth')) }, 60_000);
       if (!r.ok) {
         log('screenshot failed', label(s), r.error);
+        addEvent(s.rec, { kind: 'screenshot', error: field(r.error || 'screenshot failed') });
         return json(res, 422, { error: r.error || 'screenshot failed' });
       }
       log('screenshot', label(s), `${r.width}x${r.height} at ${r.x},${r.y} -> ${r.imageWidth}x${r.imageHeight}`);
+      addEvent(s.rec, { kind: 'screenshot', ...shotInfo(r), png: shotPng(r) });
       const { t, id, ok, ...shot } = r;
       return json(res, 200, shot);
     }
@@ -717,14 +1164,40 @@ async function handleScreen(req, res, s, code, action) {
       msg.screenshot = { monitor: shotNum('monitor'), x: shotNum('x'), y: shotNum('y'), width: shotNum('width'), height: shotNum('height'), maxWidth: clampWidth(shotNum('maxWidth')), settleMs: shotNum('settleMs') };
     }
     log('input', label(s), describeActions(actions), msg.screenshot ? '+ screenshot' : '');
-    const r = await request(s, msg, 120_000);
+    // The panel shows the actions with the text typed: it keeps them in memory only, never in the log.
+    const ev = addEvent(s.rec, { kind: 'input', actions, state: 'running' });
+    let r;
+    try {
+      r = await request(s, msg, 120_000);
+    } catch (e) {
+      Object.assign(ev, { state: 'failed', error: e instanceof Denied ? 'refused by the PC: wrong session code' : e.message });
+      updateEvent(s.rec, ev);
+      throw e;
+    }
     const { t, id, ...result } = r;
     if (r.shot) log('screenshot', label(s), `${r.shot.width}x${r.shot.height} at ${r.shot.x},${r.shot.y} -> ${r.shot.imageWidth}x${r.shot.imageHeight}`);
+    Object.assign(ev, { state: 'done', ok: Boolean(r.ok), done: Number(r.done) || 0, error: r.error ? field(r.error) : undefined, shotError: r.shotError ? field(r.shotError) : undefined });
+    if (r.shot) Object.assign(ev, shotInfo(r.shot), { png: shotPng(r.shot) });
+    updateEvent(s.rec, ev);
     // 200 even when an action failed: the reply says how many ran and carries the screenshot of the outcome.
     return json(res, 200, result);
   } finally {
     if (sessions.get(s.sid) === s) s.uiBusy = false;
+    adminChanged(s.rec);
   }
+}
+
+/** The geometry of a screenshot, for the admin panel. */
+function shotInfo(r) {
+  const n = (v) => (Number.isFinite(v) ? Math.round(v) : 0);
+  return { x: n(r.x), y: n(r.y), width: n(r.width), height: n(r.height), imageWidth: n(r.imageWidth), imageHeight: n(r.imageHeight) };
+}
+
+/** A screenshot's PNG, kept for the admin panel; nothing when the panel is off. */
+function shotPng(r) {
+  if (!ADMIN_TOKEN || typeof r.png !== 'string') return undefined;
+  const png = Buffer.from(r.png, 'base64');
+  return png.length >= 8 && png.readUInt32BE(0) === 0x89504e47 ? png : undefined;
 }
 
 /** Validates and copies a batch of input actions (only known fields, numbers rounded). */
@@ -748,6 +1221,137 @@ function cleanActions(list) {
   });
 }
 
+// ---------------------------------------------------------------- admin panel: HTTP and WebSocket
+
+const ADMIN_HTML = ADMIN_TOKEN ? fs.readFileSync(new URL('./admin.html', import.meta.url), 'utf8') : '';
+const ADMIN_COOKIE = 'shellbridge_admin';
+
+function adminTokenHash(req) {
+  const m = new RegExp(`(?:^|;\\s*)${ADMIN_COOKIE}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie || '');
+  return m ? sha256(m[1]) : null;
+}
+
+function adminTokenValid(hash) {
+  const expires = hash && adminTokens.get(hash);
+  return Boolean(expires) && expires > Date.now();
+}
+
+/** The request came from a page of this site: its Origin, when sent, names the host it was sent to. */
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+function tooManyLogins() {
+  const cutoff = Date.now() - 60_000;
+  while (loginFailures.length && loginFailures[0] < cutoff) loginFailures.shift();
+  return loginFailures.length >= MAX_LOGIN_FAILURES;
+}
+
+async function handleAdmin(req, res, url) {
+  if (!ADMIN_TOKEN) return json(res, 404, { error: 'not found' });
+  const path_ = url.pathname.replace(/\/+$/, '') || '/';
+  const read = req.method === 'GET' || req.method === 'HEAD';
+
+  if (path_ === '/admin' && read) {
+    // One page; its script runs only with this response's nonce.
+    const nonce = crypto.randomBytes(16).toString('base64');
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    return res.end(req.method === 'HEAD' ? undefined : ADMIN_HTML.replace('<script>', `<script nonce="${nonce}">`));
+  }
+
+  if (path_ === '/admin/login' && req.method === 'POST') {
+    if (!sameOrigin(req)) return json(res, 403, { error: 'cross-site request' });
+    if (tooManyLogins()) return json(res, 429, { error: 'Too many wrong passwords; wait a minute' });
+    let password = '';
+    try {
+      password = String(JSON.parse(await readBody(req, 4096)).password || '');
+    } catch {
+      return json(res, 400, { error: 'the body must be JSON with a password' });
+    }
+    if (!password || !sameSecret(password, ADMIN_TOKEN)) {
+      loginFailures.push(Date.now());
+      log('wrong admin password', clientIp(req));
+      return json(res, 403, { error: 'Wrong password' });
+    }
+    const token = crypto.randomBytes(32).toString('base64url');
+    adminTokens.set(sha256(token), Date.now() + ADMIN_SESSION_MS);
+    log('admin signed in', clientIp(req));
+    res.writeHead(204, {
+      'Set-Cookie': `${ADMIN_COOKIE}=${token}; Path=/admin; Max-Age=${ADMIN_SESSION_MS / 1000}; HttpOnly; Secure; SameSite=Strict`,
+      'Cache-Control': 'no-store',
+    });
+    return res.end();
+  }
+
+  if (path_ === '/admin/logout' && req.method === 'POST') {
+    if (!sameOrigin(req)) return json(res, 403, { error: 'cross-site request' });
+    const hash = adminTokenHash(req);
+    if (hash) {
+      adminTokens.delete(hash);
+      for (const a of adminWss.clients) if (a.tokenHash === hash) a.close(4401, 'signed out');
+    }
+    res.writeHead(204, { 'Set-Cookie': `${ADMIN_COOKIE}=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict`, 'Cache-Control': 'no-store' });
+    return res.end();
+  }
+
+  if (!adminTokenValid(adminTokenHash(req))) return json(res, 401, { error: 'sign in first' });
+
+  if (path_ === '/admin/me' && read) return json(res, 200, { version: VERSION });
+
+  const img = /^\/admin\/image\/(\d{1,12})$/.exec(path_);
+  if (img && read) {
+    const png = findImage(Number(img[1]));
+    if (!png) return json(res, 404, { error: 'that screenshot is no longer kept' });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': png.length, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' });
+    return res.end(req.method === 'HEAD' ? undefined : png);
+  }
+  return json(res, 404, { error: 'not found' });
+}
+
+const adminWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+adminWss.on('connection', (a, req) => {
+  a.ip = clientIp(req);
+  a.tokenHash = adminTokenHash(req);
+  a.subscribed = null;
+  a.watching = null;
+  a.isAlive = true;
+  a.on('pong', () => (a.isAlive = true));
+  a.send(JSON.stringify({ t: 'hello', version: VERSION, presets: VIDEO_PRESETS, sessions: [...records.values()].map(summary) }));
+  a.on('message', (data, isBinary) => {
+    if (isBinary) return;
+    let msg;
+    try {
+      msg = JSON.parse(data.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (msg.t === 'subscribe') {
+      const rec = records.get(String(msg.key || ''));
+      a.subscribed = rec ? rec.key : null;
+      if (rec) a.send(JSON.stringify({ t: 'events', key: rec.key, events: rec.events.map(publicEvent) }));
+    } else if (msg.t === 'watch') {
+      watch(a, msg).catch((e) => log('live view error', e.message));
+    } else if (msg.t === 'unwatch') {
+      unwatch(a);
+    }
+  });
+  a.on('close', () => unwatch(a));
+  a.on('error', () => {});
+});
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://relay');
   try {
@@ -760,6 +1364,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/downloads.json' && read) return json(res, 200, { version: VERSION, downloads: downloads() });
     if (DOWNLOAD_BY_URL.has(url.pathname) && read) return serveDownload(req, res, DOWNLOAD_BY_URL.get(url.pathname));
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await handleAdmin(req, res, url);
     return json(res, 404, { error: 'not found' });
   } catch (e) {
     log('error', req.method, url.pathname, e.message);
@@ -769,6 +1374,16 @@ const server = http.createServer(async (req, res) => {
 
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://relay');
+  if (url.pathname === '/admin/ws') {
+    // The admin panel: its sign-in cookie, from a page of this site.
+    if (!ADMIN_TOKEN || !adminTokenValid(adminTokenHash(req)) || !req.headers.origin || !sameOrigin(req)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    adminWss.handleUpgrade(req, socket, head, (a) => adminWss.emit('connection', a, req));
+    return;
+  }
   const key = req.headers['x-shellbridge-key'];
   if (url.pathname !== '/agent' || typeof key !== 'string' || !sameSecret(key, AGENT_KEY)) {
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
@@ -785,13 +1400,14 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 server.listen(PORT, () => {
-  log(`shellbridge relay ${VERSION} listening on :${PORT}, downloads: ${[...DOWNLOAD_BY_URL.keys()].join(', ') || 'none'}`);
+  log(`shellbridge relay ${VERSION} listening on :${PORT}, downloads: ${[...DOWNLOAD_BY_URL.keys()].join(', ') || 'none'}, admin panel: ${ADMIN_TOKEN ? 'on' : 'off'}`);
   downloads(); // logs a warning now if a download does not match this version
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     for (const ws of wss.clients) ws.close(1001, 'relay restarting');
+    for (const a of adminWss.clients) a.close(1001, 'relay restarting');
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   });

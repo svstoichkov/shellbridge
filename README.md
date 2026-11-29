@@ -10,23 +10,26 @@ The person at the PC runs `shellbridge.exe` and presses **Start session**. Their
 │ shellbridge.exe    │ ───────────────► │ shellbridge relay   │ ◄─────── │ shellbridge MCP     │
 │  └ PowerShell 5.1  │   /agent         │  (Node, Docker)     │  /api    │  server + AI skill  │
 └────────────────────┘                  └─────────────────────┘  token   └─────────────────────┘
+                                                   ▲  /admin
+                                                   └──────────── you, in a browser: admin panel
 ```
 
 - **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started.
-- **Relay** (`relay/`): a small Node service. Agents connect to `/agent`; you send commands to `/api`, protected by an operator token. It also serves the agent exe for download.
+- **Relay** (`relay/`): a small Node service. Agents connect to `/agent`; you send commands to `/api`, protected by an operator token. It also serves the agent exe for download and, if you give it an admin password, an [admin panel](#admin-panel) at `/admin`: the connected PCs, what your AI agent does on each as it happens, and a live view of a PC's screen.
 - **MCP server and AI skill** (`mcp/`, `skills/shellbridge/`): `mcp/shellbridge_mcp.py` is the operator client, an MCP server through which an AI agent (Claude Code or another MCP client) lists PCs, runs commands, sees the screen and sends input; `SKILL.md` teaches the agent how to work on someone else's PC safely. There is no command-line client.
 
 ## Security model
 
 shellbridge hands out a remote shell on someone's PC, so it is designed so that only you can send commands, and only while they let you:
 
-- **The person decides when, and who.** Nothing connects until they press Start session. Every request must carry the session code shown in their window, which only they can pass on: the relay keeps only a hash of it to find the session, never lists or logs it, refuses requests without a matching code and throttles wrong guesses (10 a minute), and the agent checks the code again on every request and refuses (and logs) any without it. End session kills PowerShell and invalidates the code; the next session gets a new one. A session also ends by itself after an hour without activity, so a forgotten window does not keep a working code.
+- **The person decides when, and who.** Nothing connects until they press Start session. Every request must carry the session code shown in their window, which only they can pass on: the relay finds the session by a hash of the code, never lists or logs it, refuses requests without a matching code and throttles wrong guesses (10 a minute), and the agent checks the code again on every request and refuses (and logs) any without it. With the admin panel on, the relay also keeps a code in memory once the agent has accepted it, so the panel's live view needs no second copy; that changes nothing for an attacker, since the relay sees the code in every operator request anyway. End session kills PowerShell and invalidates the code; the next session gets a new one. A session also ends by itself after an hour without activity, so a forgotten window does not keep a working code.
 - **Commands come only from the operator API**, which needs the operator token as well as the code. Keep `/api` off the internet entirely (LAN or VPN only) and expose just `/agent` and the download publicly. A leaked or reverse-engineered agent exe gives nobody the ability to run commands.
 - **The relay is trusted.** It sees each code in the operator's requests, and every command, output and screenshot passes through it unencrypted (inside TLS to each side). The hash it keeps does not protect the code against the relay itself: a code is 6 characters from 32 (30 bits), which a computer runs through in minutes. Whoever controls the relay's host can therefore act on every PC that has a session on. Run it on a machine only you control.
 - **The agent key is not a secret.** It is built into every copy of the exe, so anyone can open `/agent`; it only keeps random scanners away. The relay limits what one address can do there (3 sessions, 6 connections, 30 connection attempts a minute, small messages until an agent has identified itself) and caps the PC details an agent reports.
 - **Nothing persists on their PC.** No service, no startup entry, no files besides the exe. Access lasts as long as the window is open; PowerShell and its child processes run in a Windows job object that is killed when the window closes.
 - **No planted DLLs.** The exe usually runs elevated from the Downloads folder, so it loads Windows DLLs from System32 only, never from its own folder: a DLL dropped next to it cannot run with its rights. PowerShell talks to the agent over a private pipe that only the PowerShell process the agent started may use.
-- **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result. The relay logs every connection and session, each command's size and hash (not its text, which may hold secrets) and each input action (not the text typed).
+- **Everything is visible.** The window lists each command, screenshot, click, key press and typed text with its result, and says when the helper is watching the screen live. The relay logs every connection and session, each command's size and hash (not its text, which may hold secrets) and each input action (not the text typed).
+- **The admin panel is for you alone.** It needs its own password (not the operator token, which every AI session using the MCP server can read), shows commands, output and screenshots that may hold secrets, and keeps them only in the relay's memory. Its live view needs the session code like everything else that touches a PC: nobody sees a screen whose code was never handed out. Keep `/admin` off the internet, like `/api`.
 - **Privileges are theirs to give.** The exe asks for `highestAvailable`: an administrator gets a UAC prompt and runs elevated, a standard user runs as themselves.
 - **Their PC is untrusted from your side.** What you get back (output, files, the screen) can be crafted to mislead you, or an AI agent working for you. See [Restricted operator setup](#restricted-operator-setup).
 
@@ -39,7 +42,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.6.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.7.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -49,9 +52,10 @@ services:
     environment:
       AGENT_KEY: <random string, also built into the exe>
       OPERATOR_TOKEN_FILE: /data/operator_token
+      ADMIN_TOKEN_FILE: /data/admin_token    # the admin panel's password; leave out to turn the panel off
       EXE_PATH: /data/shellbridge.exe        # served at /shellbridge.exe and listed on the download page
     volumes:
-      - ./shellbridge-data:/data:ro           # operator_token (mode 0600, owner 1000) and shellbridge.exe
+      - ./shellbridge-data:/data:ro           # operator_token, admin_token (mode 0600, owner 1000) and shellbridge.exe
     expose:
       - 8080
 ```
@@ -60,10 +64,11 @@ services:
 |----------|---------|
 | `AGENT_KEY` / `AGENT_KEY_FILE` | Key agents must send in `X-Shellbridge-Key` (required) |
 | `OPERATOR_TOKEN` / `OPERATOR_TOKEN_FILE` | Bearer token for `/api` (required) |
+| `ADMIN_TOKEN` / `ADMIN_TOKEN_FILE` | Password of the admin panel at `/admin` (optional; without it the panel is off and the relay keeps no activity or codes) |
 | `EXE_PATH` | Agent exe to offer for download: served at `/<file name>` and listed, with the version read from the exe, on the download page at `/` and in `/downloads.json` (optional) |
 | `PORT` | Listen port, default `8080` |
 
-Generate both secrets with something like `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+Generate the secrets with something like `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 A git tag can be moved. For builds that cannot change under you, pin the release's full commit hash instead of the tag (`build: https://github.com/svstoichkov/shellbridge.git#<commit>:relay`).
 
@@ -83,7 +88,7 @@ relay.example.com {
 }
 ```
 
-Reach `/api` from your own network instead: publish the relay's port only on a LAN or VPN address (for example `ports: ["10.0.0.5:8080:8080"]`), or serve a second site that only your network can reach. If you filter by client address instead, first check that the proxy sees real client IPs; behind some Docker setups every request appears to come from a private address.
+Reach `/api` and `/admin` from your own network instead: publish the relay's port only on a LAN or VPN address (for example `ports: ["10.0.0.5:8080:8080"]`), or serve a second site that only your network can reach. If you filter by client address instead, first check that the proxy sees real client IPs; behind some Docker setups every request appears to come from a private address.
 
 WebSocket upgrades pass through Caddy's `reverse_proxy` without extra configuration. With nginx, set `proxy_http_version 1.1` and the `Upgrade`/`Connection` headers, and raise `proxy_read_timeout` (the relay pings every 25 s).
 
@@ -130,6 +135,16 @@ Each tool also takes an optional `code`; by default it uses the code that AI ses
 Point coordinates (and `region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The server keeps that screenshot's geometry in memory and converts to screen pixels; screenshots themselves are never written to disk. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
 
 How the remote session behaves: up to 8 named PowerShell sessions per PC, each with its own variables and current folder, running commands side by side (one at a time within a session); it is Windows PowerShell 5.1; prompts (`Read-Host`, confirmations) fail instead of waiting; programs reading stdin get end-of-file; a command past its time limit, or one that calls `exit`, is killed with everything it started and a fresh session begins.
+
+## Admin panel
+
+With `ADMIN_TOKEN` set, the relay serves an admin panel at `/admin` for you, the person running it: sign in with that password (your browser can remember it). It shows:
+
+- **The PCs**: every PC with a session on, and those that disconnected or ended in the last two hours, with the user, Windows and PowerShell versions, address, whether it runs as administrator, whether a helper has connected with the code, and what is running.
+- **What happens on a PC, as it happens**: select one to follow each command with its output, exit code and duration, every screenshot your AI agent took (click to enlarge), and each batch of clicks, keys and typed text with the screenshot of its outcome. A command shows up the moment it starts and is filled in when it finishes.
+- **A live view of its screen**: press Live view to watch the PC's screen, about 4 to 12 frames a second depending on the quality you pick, any monitor or all of them, full screen if you like. It is view only. Once a helper has connected to that PC with its code, one click starts it; otherwise the panel asks you for the code. The person at the PC sees in their window that their helper is watching, and when they stop. Frames are JPEG and sent only when the screen changes, and the agent sends the next one only after the relay has passed on the last, so a slow connection gets fewer frames instead of a backlog. The lock screen and UAC prompts cannot be captured; the view says so until they are gone.
+
+The panel's record of a session lives only in the relay's memory, never on disk, and stays for two hours after the session ends: up to 500 entries, 256 KB of each command or output, 8 MB of text and 20 screenshots per session, 150 MB of screenshots in all. A restart of the relay clears it and signs you out. Sign-ins last 12 hours; 10 wrong passwords in a minute lock the sign-in for a minute. Watching does not count as activity, so a session still ends after an hour in which the helper sent nothing.
 
 ### Restricted operator setup
 
@@ -179,7 +194,7 @@ There is no backwards compatibility: the relay accepts only agents and MCP serve
 - Windows 10 and 11, x64 (ARM64 PCs run it under emulation).
 - Secure screens (UAC prompts, the lock screen, the sign-in screen) cannot be captured or controlled; the person at the PC handles them.
 - A non-elevated agent cannot send input to elevated windows (Windows blocks it); run the agent as administrator to control them.
-- Screenshots are stills, not a video stream: take a new one after each action.
-- Sessions live in the relay's memory; restarting the relay makes agents reconnect with the same session code, but a command in flight is lost.
+- An AI agent works from screenshots, which are stills: it takes a new one after each action. The live view in the admin panel is for people, and is view only.
+- Sessions live in the relay's memory; restarting the relay makes agents reconnect with the same session code, but a command in flight is lost, and so is the admin panel's record of every session.
 - A session ends by itself after an hour in which the helper sent nothing (a running command or screen action counts as activity). Start the exe with `--idle-minutes N` (1 to 1440) for another limit.
 - At most 20 sessions per relay and 3 per address.

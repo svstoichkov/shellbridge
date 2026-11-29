@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.6.0";
+    public const string Version = "1.7.0";
 
     static int Main(string[] args)
     {
@@ -151,6 +151,9 @@ static class Session
     }
 }
 
+/// <summary>What the live view sends: which monitor (-1: all), how wide, how often and at what JPEG quality.</summary>
+sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Quality);
+
 sealed record SystemInfo(string Host, string User, string Os, bool Elevated, string PowerShell)
 {
     public static SystemInfo Read() => new(
@@ -193,6 +196,11 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
     readonly SemaphoreSlim sendLock = new(1, 1);
     readonly SemaphoreSlim screenLock = new(1, 1);
+    // Live view: frames go out while the relay's admin panel watches (StreamAsync), one at a time.
+    readonly object streamGate = new();
+    readonly SemaphoreSlim frameAck = new(0, 1);
+    CancellationTokenSource? streamCts;
+    StreamSettings streamSettings = new(0, 1280, 8, 55);
     // The routing id is random and never shown; the code is what the person reads out.
     string sid = Random(16);
     readonly string code = Random(6);
@@ -269,6 +277,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                 }
                 await SendHello();
                 welcomed = await ReceiveLoop(socket, token);
+                StopStream(null); // the relay starts it again after a reconnect if someone still watches
             }
             catch (Exception) when (ended || token.IsCancellationRequested)
             {
@@ -304,6 +313,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     public void Close()
     {
         ended = true;
+        StopStream(null);
         var socket = ws;
         if (socket?.State == WebSocketState.Open)
             _ = socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "session ended", CancellationToken.None)
@@ -386,6 +396,12 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                 }
                 continue;
             }
+            if (type == "frame_ack")
+            {
+                // Flow control for the live view, not a request: the relay has passed on the last frame.
+                ReleaseAck();
+                continue;
+            }
             if (id is null || type is null) continue;
 
             // Every request must carry this session's code; the relay checks it too.
@@ -460,6 +476,37 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                 case "input":
                     var action = m.Clone();
                     _ = Task.Run(() => Input(id, action));
+                    break;
+                case "stream_start":
+                    StartStream(new StreamSettings(
+                        Math.Clamp(Int(m, "monitor") ?? 0, -1, 15),
+                        Math.Clamp(Int(m, "maxWidth") ?? 1280, 320, ScreenCapture.MaxImageWidth),
+                        Math.Clamp(Int(m, "fps") ?? 8, 1, 15),
+                        Math.Clamp(Int(m, "quality") ?? 55, 10, 95)));
+                    var monitors = ScreenCapture.Monitors();
+                    await TrySend(w =>
+                    {
+                        w.WriteString("t", "stream_started");
+                        w.WriteString("id", id);
+                        w.WriteStartArray("monitors");
+                        foreach (var mon in monitors)
+                        {
+                            w.WriteStartObject();
+                            w.WriteNumber("width", mon.Width);
+                            w.WriteNumber("height", mon.Height);
+                            w.WriteBoolean("primary", mon.Primary);
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
+                    });
+                    break;
+                case "stream_stop":
+                    StopStream("Your helper stopped watching your screen");
+                    await TrySend(w =>
+                    {
+                        w.WriteString("t", "stream_stopped");
+                        w.WriteString("id", id);
+                    });
                     break;
                 case "end":
                     await TrySend(w =>
@@ -735,6 +782,145 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
 
     static int? Int(JsonElement m, string name) =>
         m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
+
+    // ---------------------------------------------------------------- live view
+
+    /// <summary>Starts sending frames, or changes the settings of the frames being sent.</summary>
+    void StartStream(StreamSettings settings)
+    {
+        lock (streamGate)
+        {
+            streamSettings = settings;
+            if (streamCts is not null) return; // the loop picks up the new settings
+            streamCts = new CancellationTokenSource();
+            var token = streamCts.Token;
+            Ui.Activity("Your helper is watching your screen live", "");
+            Ui.Status(UiState.Ok, "Your helper is watching your screen");
+            _ = Task.Run(() => StreamAsync(token));
+        }
+    }
+
+    /// <summary>Stops the frames; <paramref name="activity"/> says so in the window (null when the session or connection ends anyway).</summary>
+    void StopStream(string? activity)
+    {
+        CancellationTokenSource? c;
+        lock (streamGate)
+        {
+            c = streamCts;
+            streamCts = null;
+        }
+        if (c is null) return;
+        c.Cancel();
+        if (activity is not null && !ended)
+        {
+            Ui.Activity(activity, "");
+            Ui.Status(UiState.Ok, "Your helper is connected");
+        }
+    }
+
+    void ReleaseAck()
+    {
+        try
+        {
+            frameAck.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Captures the screen up to settings.Fps times a second and sends each changed frame as a binary
+    /// JPEG message, then waits for the relay's frame_ack before the next, so a slow connection gets
+    /// fewer frames instead of a growing queue. Unchanged frames are not sent. While the screen cannot
+    /// be captured (locked, a UAC prompt), the relay gets a stream_status saying why.
+    /// </summary>
+    async Task StreamAsync(CancellationToken token)
+    {
+        var current = Array.Empty<byte>();
+        var previous = Array.Empty<byte>();
+        int pw = 0, ph = 0;
+        StreamSettings? sent = null;
+        string? blocked = null;
+        try
+        {
+            while (!token.IsCancellationRequested && !ended)
+            {
+                var settings = streamSettings;
+                var started = Environment.TickCount64;
+                int w, h;
+                try
+                {
+                    (w, h) = ScreenCapture.CaptureFrame(settings.Monitor, settings.MaxWidth, ref current);
+                }
+                catch (Exception e)
+                {
+                    if (e.Message != blocked)
+                    {
+                        blocked = e.Message;
+                        await TrySend(m =>
+                        {
+                            m.WriteString("t", "stream_status");
+                            m.WriteString("state", "blocked");
+                            m.WriteString("error", e.Message);
+                        });
+                    }
+                    sent = null; // send a frame as soon as the screen is back
+                    await Task.Delay(1000, token);
+                    continue;
+                }
+                if (blocked is not null)
+                {
+                    blocked = null;
+                    await TrySend(m =>
+                    {
+                        m.WriteString("t", "stream_status");
+                        m.WriteString("state", "on");
+                    });
+                }
+
+                var length = w * h * 4;
+                var same = sent == settings && w == pw && h == ph && current.AsSpan(0, length).SequenceEqual(previous.AsSpan(0, length));
+                if (!same)
+                {
+                    var jpeg = Jpeg.EncodeBgra(current, w, h, settings.Quality);
+                    while (frameAck.Wait(0)) { } // a late ack from before
+                    await SendBinary(jpeg);
+                    await frameAck.WaitAsync(TimeSpan.FromSeconds(10), token); // carry on without it after 10 s
+                    (previous, current) = (current, previous);
+                    (pw, ph, sent) = (w, h, settings);
+                }
+                var wait = 1000 / settings.Fps - (int)(Environment.TickCount64 - started);
+                if (wait > 0) await Task.Delay(wait, token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            if (!ended && !token.IsCancellationRequested) Ui.Activity("The live view stopped: " + Describe(e), "error");
+            lock (streamGate)
+            {
+                if (streamCts?.Token == token) streamCts = null;
+            }
+        }
+    }
+
+    async Task SendBinary(byte[] data)
+    {
+        var socket = ws;
+        if (socket is null || socket.State != WebSocketState.Open) throw new InvalidOperationException("not connected");
+        await sendLock.WaitAsync();
+        try
+        {
+            await socket.SendAsync(data, WebSocketMessageType.Binary, true, CancellationToken.None);
+        }
+        finally
+        {
+            sendLock.Release();
+        }
+    }
 
     async Task TrySend(Action<Utf8JsonWriter> write)
     {
