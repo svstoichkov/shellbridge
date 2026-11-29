@@ -20,10 +20,17 @@ static class Updater
     const string Manual =
         "This is shellbridge {0}, and the server only accepts the newest version. Download the current shellbridge.exe from your helper and run that instead.";
 
+    const string Waiting =
+        "This is shellbridge {0}, and the server now needs a newer version. shellbridge installs it by itself as soon as the server offers it, so you can leave this window open. Or download the current shellbridge.exe from your helper.";
+
+    static readonly object Gate = new();
+    static readonly SemaphoreSlim wake = new(0, 1);
     static Uri relay = null!;
     static byte[]? publicKey;
     static string[] commandLine = [];
-    static int busy; // 1 while an update is being looked for or installed
+    static int busy; // 1 while the start-up check runs
+    static int installing; // 1 while an update is downloaded and put in place
+    static bool waiting; // a refused agent is waiting for the server to offer the new version
 
     sealed record Offer(string Version, Uri Url, byte[] Signature);
 
@@ -60,7 +67,7 @@ static class Updater
             Offer? offer;
             try
             {
-                offer = await FindAsync(TimeSpan.FromSeconds(6));
+                (_, offer) = await FindAsync(TimeSpan.FromSeconds(6));
             }
             catch (Exception e) when (e is not ShellbridgeUpdateException)
             {
@@ -81,32 +88,93 @@ static class Updater
         }
     }
 
-    /// <summary>The relay refused this version: update and start a new session, or ask for the current exe.</summary>
+    /// <summary>
+    /// The relay refused this version. The session ends; the agent then installs the version the relay offers,
+    /// waiting for it if need be, and starts a new session. Without an update key it asks for the current exe.
+    /// </summary>
     public static async Task OnOutdatedAsync(string serverMessage)
     {
-        var manual = string.Format(Manual, Program.Version);
         if (!Enabled)
         {
-            Session.End(manual, "The server refused this version: " + serverMessage, UiState.Error, "Update needed");
+            Session.End(string.Format(Manual, Program.Version), "The server refused this version: " + serverMessage, UiState.Error, "Update needed");
             return;
         }
-        if (Interlocked.Exchange(ref busy, 1) == 1) return; // the reconnect loop said it again
+        Session.End(Updating(null, true), "The server needs a newer shellbridge", UiState.Busy, "Updating…");
+        lock (Gate)
+        {
+            if (waiting)
+            {
+                Wake(); // already waiting (Start session was pressed): look again now
+                return;
+            }
+            waiting = true;
+        }
         try
         {
-            Session.End(Updating(null, true), "The server needs a newer shellbridge", UiState.Busy, "Updating…");
-            var offer = await FindAsync(TimeSpan.FromSeconds(15))
-                ?? throw new ShellbridgeUpdateException("the server does not offer a newer shellbridge.exe");
-            await InstallAsync(offer, true);
-        }
-        catch (Exception e)
-        {
-            Ui.Activity("Could not update automatically: " + Describe(e), "failed");
-            Ui.Idle(UiState.Error, "Update needed", manual);
-            Ui.EnableStart();
+            await UpdateWhenOfferedAsync();
         }
         finally
         {
-            Volatile.Write(ref busy, 0);
+            lock (Gate) waiting = false;
+        }
+    }
+
+    static void Wake()
+    {
+        try
+        {
+            wake.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Looks until the relay offers the version it accepts, then installs it (and exits); or until the relay
+    /// accepts this version again, then starts the session again. A relay may well restart before its new exe
+    /// is in place, and an always-on PC has nobody to press a button, so this never gives up: it looks again
+    /// after 15 s, then less and less often, up to every 5 minutes, and at once when Start session is pressed.
+    /// </summary>
+    static async Task UpdateWhenOfferedAsync()
+    {
+        var delay = TimeSpan.FromSeconds(15);
+        string? reported = null;
+        while (true)
+        {
+            string problem;
+            try
+            {
+                var (relayVersion, offer) = await FindAsync(TimeSpan.FromSeconds(15));
+                if (offer is not null)
+                {
+                    await InstallAsync(offer, true); // returns only when the new version did not start
+                    return;
+                }
+                if (relayVersion == Program.Version)
+                {
+                    Ui.Activity("The server accepts this version again", "");
+                    Session.Start();
+                    return;
+                }
+                problem = "the server does not offer the new version yet";
+            }
+            catch (Exception e)
+            {
+                problem = Describe(e);
+            }
+            if (problem != reported)
+            {
+                Ui.Activity("Waiting for the new version: " + problem, "waiting");
+                reported = problem;
+            }
+            Ui.Idle(UiState.Warn, "Waiting for an update", string.Format(Waiting, Program.Version));
+            Ui.EnableStart();
+            await wake.WaitAsync(delay);
+            delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, 300));
+            // Start session was pressed and the server took it: nothing left to wait for. (Refused, it ends
+            // the session and wakes this loop instead.)
+            if (Session.IsActive) return;
         }
     }
 
@@ -164,19 +232,23 @@ static class Updater
         return http;
     }
 
-    /// <summary>The newer version the relay offers, if any: the exe it lists as the one it accepts.</summary>
-    static async Task<Offer?> FindAsync(TimeSpan timeout)
+    /// <summary>
+    /// The relay's own version (the one it accepts), and the newer version it offers, if any: the exe it lists
+    /// as the one it accepts.
+    /// </summary>
+    static async Task<(string? RelayVersion, Offer? Offer)> FindAsync(TimeSpan timeout)
     {
         using var http = Client(timeout);
         http.MaxResponseContentBufferSize = 1024 * 1024;
         using var doc = JsonDocument.Parse(await http.GetByteArrayAsync(new Uri(HttpBase, "/downloads.json")));
-        if (!doc.RootElement.TryGetProperty("downloads", out var list) || list.ValueKind != JsonValueKind.Array) return null;
+        var relayVersion = Text(doc.RootElement, "version");
+        if (!doc.RootElement.TryGetProperty("downloads", out var list) || list.ValueKind != JsonValueKind.Array) return (relayVersion, null);
         foreach (var d in list.EnumerateArray())
         {
             if (!Text(d, "file").EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
             var version = Text(d, "version");
-            if (!(d.TryGetProperty("current", out var current) && current.ValueKind == JsonValueKind.True)) return null; // the relay would refuse it too
-            if (!Version.TryParse(version, out var v) || v <= Own) return null;
+            if (!(d.TryGetProperty("current", out var current) && current.ValueKind == JsonValueKind.True)) return (relayVersion, null); // the relay would refuse it too
+            if (!Version.TryParse(version, out var v) || v <= Own) return (relayVersion, null);
             var url = Text(d, "url");
             if (!url.StartsWith('/') || url.StartsWith("//")) throw new ShellbridgeUpdateException("the server lists the download at another address");
             var signature = Text(d, "signature");
@@ -190,13 +262,29 @@ static class Updater
             {
                 throw new ShellbridgeUpdateException("the server sent a malformed signature");
             }
-            return new Offer(version, new Uri(HttpBase, url), sig);
+            return (relayVersion, new Offer(version, new Uri(HttpBase, url), sig));
         }
-        return null;
+        return (relayVersion, null);
     }
 
-    /// <summary>Downloads, checks and installs the offered version, then starts it and exits; throws if anything is wrong.</summary>
+    /// <summary>
+    /// Downloads, checks and installs the offered version, then starts it and exits; throws if anything is wrong.
+    /// Returns only when the new version is in place but did not start (the window then says to run it again).
+    /// </summary>
     static async Task InstallAsync(Offer offer, bool newSession)
+    {
+        if (Interlocked.Exchange(ref installing, 1) == 1) throw new ShellbridgeUpdateException("an update is already being installed");
+        try
+        {
+            await InstallOnceAsync(offer, newSession);
+        }
+        finally
+        {
+            Volatile.Write(ref installing, 0);
+        }
+    }
+
+    static async Task InstallOnceAsync(Offer offer, bool newSession)
     {
         if (Session.IsActive) Session.End(Updating(offer.Version, newSession), $"Updating to shellbridge {offer.Version}", UiState.Busy, "Updating…");
         else Ui.Idle(UiState.Busy, "Updating…", Updating(offer.Version, newSession));
@@ -228,9 +316,10 @@ static class Updater
         }
         catch (Exception e)
         {
+            Ui.Activity("The new version did not start: " + Describe(e), "failed");
             Ui.Idle(UiState.Error, "Updated",
                 $"shellbridge was updated to version {offer.Version} but could not start again ({Describe(e)}). Close this window and run shellbridge.exe again.");
-            throw new ShellbridgeUpdateException("the new version did not start: " + Describe(e));
+            return;
         }
         await Task.Delay(300); // lets the window show the last row
         Environment.Exit(0); // the job objects take PowerShell down with this process
