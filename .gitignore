@@ -3,3 +3,4 @@ obj/
 publish/
 node_modules/
 __pycache__/
+testvm/shared/

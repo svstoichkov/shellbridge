@@ -1,0 +1,27 @@
+# A disposable Windows 11 VM for testing the agent: dockur/windows runs it in QEMU
+# with KVM inside a container. Clicks and keys sent while testing stay inside the VM.
+# How to start, view and reset it: AGENTS.md, Build and test.
+name: shellbridge-testvm
+services:
+  windows:
+    image: dockurr/windows:6.06
+    container_name: shellbridge-testvm
+    environment:
+      VERSION: "11"
+      HOST: "SB-TESTVM"
+      RAM_SIZE: "8G"
+      CPU_CORES: "4"
+      DISK_SIZE: "64G"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    ports:
+      - 127.0.0.1:8006:8006
+    volumes:
+      - storage:/storage
+      - ./shared:/shared
+    stop_grace_period: 2m
+volumes:
+  storage:
