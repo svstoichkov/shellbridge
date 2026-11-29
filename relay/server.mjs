@@ -568,7 +568,7 @@ async function handleApi(req, res, url) {
   if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
   const client = req.headers['x-shellbridge-client'];
   if (client !== VERSION) {
-    return json(res, 426, { error: `this operator CLI is version ${client || 'unknown'}; the relay accepts only ${VERSION}: update the shellbridge skill` });
+    return json(res, 426, { error: `this shellbridge MCP server is version ${client || 'unknown'}; the relay accepts only ${VERSION}: install the matching MCP server and skill` });
   }
 
   // Connected PCs, without anything that would let you act on one: that takes the code.

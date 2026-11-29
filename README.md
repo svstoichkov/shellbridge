@@ -7,14 +7,14 @@ The person at the PC runs `shellbridge.exe` and presses **Start session**. Their
 ```
  their PC                                your server                      you / your agent
 ┌────────────────────┐   outbound wss   ┌─────────────────────┐  HTTPS   ┌─────────────────────┐
-│ shellbridge.exe    │ ───────────────► │ shellbridge relay   │ ◄─────── │ shellbridge.py CLI  │
-│  └ PowerShell 5.1  │   /agent         │  (Node, Docker)     │  /api    │  (or the AI skill)  │
+│ shellbridge.exe    │ ───────────────► │ shellbridge relay   │ ◄─────── │ shellbridge MCP     │
+│  └ PowerShell 5.1  │   /agent         │  (Node, Docker)     │  /api    │  server + AI skill  │
 └────────────────────┘                  └─────────────────────┘  token   └─────────────────────┘
 ```
 
 - **Agent** (`agent/`): one native Windows exe (about 5 MB, .NET 10 native AOT, no runtime needed). Its window has Start session and End session, shows the session code and the connection status, and lists everything the helper does. It stays open between sessions; each new session gets a new code. It connects out to your relay over a WebSocket, so NAT, firewalls and changing IPs on their side don't matter. It keeps one PowerShell session alive, so variables and the current folder carry over between commands, and takes screenshots (PNG, mouse pointer included) and sends mouse and keyboard input itself. Closing the window kills PowerShell and everything it started.
 - **Relay** (`relay/`): a small Node service. Agents connect to `/agent`; you send commands to `/api`, protected by an operator token. It also serves the agent exe for download.
-- **CLI and AI skill** (`skills/shellbridge/`): `scripts/shellbridge.py` lists connected PCs and runs commands; `SKILL.md` teaches AI agents (Claude Code and others that read Agent Skills) how to use it safely.
+- **MCP server and AI skill** (`mcp/`, `skills/shellbridge/`): `mcp/shellbridge_mcp.py` is the operator client, an MCP server through which an AI agent (Claude Code or another MCP client) lists PCs, runs commands, sees the screen and sends input; `SKILL.md` teaches the agent how to work on someone else's PC safely. There is no command-line client.
 
 ## Security model
 
@@ -39,7 +39,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.5.1:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.6.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -99,69 +99,47 @@ This writes `agent/publish/shellbridge.exe` with your relay's address and agent 
 
 ## Operate a PC
 
-Configure the CLI once with `~/.shellbridge.json`:
+The operator side is an MCP server, `mcp/shellbridge_mcp.py` (Python 3, standard library only), used by an AI agent: Claude Code or any other MCP client. There is no command-line client. Configure it once with `~/.shellbridge.json`:
 
 ```json
 { "url": "https://relay.example.com", "token": "<operator token>" }
 ```
 
-or with `SHELLBRIDGE_URL` and `SHELLBRIDGE_TOKEN`. Then:
+or with `SHELLBRIDGE_URL` and `SHELLBRIDGE_TOKEN` in its environment. Copy the file from the release that matches your relay somewhere stable and register it, with Claude Code for all projects:
 
 ```
-python skills/shellbridge/scripts/shellbridge.py list
-python skills/shellbridge/scripts/shellbridge.py connect K7P-2XW     # the code from their window
-python skills/shellbridge/scripts/shellbridge.py exec -c K7P-2XW 'Get-Service Spooler'
-python skills/shellbridge/scripts/shellbridge.py exec -c K7P-2XW -t 600 < fix-printer.ps1
-python skills/shellbridge/scripts/shellbridge.py end -c K7P-2XW
+claude mcp add --scope user shellbridge -- python -I /path/to/shellbridge_mcp.py
 ```
 
-| Command | Does |
-|---------|------|
+Then install the skill: copy `skills/shellbridge/` into your agent's skills directory, for Claude Code `~/.claude/skills/shellbridge` (all projects) or `.claude/skills/shellbridge` (one project). It is an [Agent Skill](https://agentskills.io), a single `SKILL.md` that the agent loads only when it needs it. With it, the agent knows to ask for the session code, investigate before changing things, write Windows PowerShell 5.1, avoid prompts, set time limits, batch predictable screen actions and check results with small zoomed screenshots, ask before destructive actions on someone else's PC, and stop when the MCP server is missing instead of improvising another way in.
+
+| Tool | Does |
+|------|------|
 | `list` | PCs with a session on: PC name, user, admin or not, Windows and PowerShell versions (never their codes) |
-| `wait [-t SECONDS]` | Waits until a PC starts a session |
-| `connect CODE` | Checks the session code with the PC |
-| `exec [-p SHELL] [-t SECONDS] [COMMAND]` | Runs COMMAND, or a script from stdin, in PowerShell session SHELL (default `main`, opened on first use). Default time limit 120 s, at most 3600 |
+| `connect {code}` | Checks the session code with the PC; later calls in the same AI session use it |
+| `exec {command, shell?, timeout?}` | Runs a PowerShell script in session `shell` (default `main`, opened on first use); default time limit 120 s, at most 3600. Returns the output and a status line such as `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]`, marked as an error when the command wrote errors, timed out or exited non-zero |
+| `screenshot {region?, monitor?, max_width?}` | An image of the primary monitor (scaled to 1280 px wide by default), another monitor, the whole desktop (`all`) or a zoomed `[x, y, w, h]` region of the previous screenshot, with its geometry and the pointer position |
+| `act {actions, screenshot?}` | Runs mouse and keyboard actions in order in one request: `click X Y [double\|right\|middle]`, `move X Y`, `drag X1 Y1 X2 Y2 [X3 Y3 …]` (one stroke), `scroll X Y N` (negative = down), `type TEXT` (new lines are Enter), `key COMBO` (`enter`, `ctrl+s`, `alt+f4`, `win+r`…), `wait MS`; then, unless `screenshot` is false, an image of the same view as the last screenshot |
 | `shells` | The PC's PowerShell sessions: busy or idle, current folder, last command |
-| `reset [-p SHELL]` | Restarts a PowerShell session with a clean state |
-| `close-shell SHELL` | Closes a PowerShell session and kills everything it started |
+| `reset {shell?}` | Restarts a PowerShell session with a clean state |
+| `close_shell {name}` | Closes a PowerShell session and kills everything it started |
 | `end` | Ends the session on the PC: PowerShell stops, the code stops working, the window stays open |
-| `screenshot [-o FILE] [--monitor N\|all] [--region X Y W H] [--max-width PX]` | Saves a PNG of the primary monitor (scaled to 1280 px wide by default), another monitor, the whole desktop or a zoomed region, and prints its path and geometry |
-| `click X Y [--double] [--right\|--middle]` | Clicks at a point |
-| `move X Y`, `drag X1 Y1 X2 Y2 [X3 Y3 …]` | Moves the pointer; drags with the left button through all the points in one stroke |
-| `scroll X Y AMOUNT [--horizontal]` | Turns the wheel AMOUNT notches at a point (negative = down) |
-| `type TEXT` | Types text into the focused control (or text from stdin); new lines are sent as Enter |
-| `key COMBO` | Presses a key or combination: `enter`, `esc`, `ctrl+s`, `alt+f4`, `win+r`, `ctrl+shift+esc`, `f5`… |
-| `do ACTION [ACTION …]` | Runs several actions in one request: `"click 412 230"`, `"click X Y double"`, `"drag X1 Y1 X2 Y2 …"`, `"scroll X Y -3"`, `"type text"`, `"key ctrl+s"`, `"wait 500"` (or one per line on stdin) |
 
-Every input command (and `do`) takes `--shot`: a screenshot right after the actions, in the same request, of the same view as the last screenshot.
+Each tool also takes an optional `code`; by default it uses the code that AI session connected with. Each AI session runs its own server process, which remembers only its own code, so two AI sessions working on two PCs from the same account never send a command to the wrong one.
 
-Every command after `connect` takes the session code: `-c CODE`, or env `SHELLBRIDGE_CODE`. Nothing remembers a "current" PC, so two helpers, or two AI sessions, working on two PCs from the same account never send a command to the wrong one. Command output goes to stdout and a status line such as `[shell main · C:\Users\Maria · errors · exit 1 · 0.4 s]` to stderr; the exit status is 1 when the command wrote errors, timed out or exited non-zero.
-
-Point coordinates (and `--region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The CLI keeps each screenshot and its geometry in a private per-user folder (`%LOCALAPPDATA%\shellbridge`, or `~/.local/state/shellbridge`, owner-only) and converts to screen pixels; `--screen` takes screen pixels directly. Screenshots show someone else's screen, so they are deleted after a day, and at `end`. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
+Point coordinates (and `region`) are pixels in the most recent screenshot of that session: look at the image, then click what you see. The server keeps that screenshot's geometry in memory and converts to screen pixels; screenshots themselves are never written to disk. The agent is per-monitor DPI aware, so screen pixels are physical pixels on every monitor.
 
 How the remote session behaves: up to 8 named PowerShell sessions per PC, each with its own variables and current folder, running commands side by side (one at a time within a session); it is Windows PowerShell 5.1; prompts (`Read-Host`, confirmations) fail instead of waiting; programs reading stdin get end-of-file; a command past its time limit, or one that calls `exit`, is killed with everything it started and a fresh session begins.
 
-## Use it from an AI agent
-
-`skills/shellbridge/` is an [Agent Skill](https://agentskills.io): a `SKILL.md` with instructions plus the CLI. Copy the folder into your agent's skills directory, for Claude Code `~/.claude/skills/shellbridge` (all projects) or `.claude/skills/shellbridge` (one project), from the release that matches your relay. The agent then knows to ask for the session code, investigate before changing things, write Windows PowerShell 5.1, avoid prompts, set time limits, batch predictable screen actions and check results with small zoomed screenshots, and ask before destructive actions on someone else's PC.
-
-For visual work, also register the bundled MCP server, which returns screenshots inline: acting and looking then take one tool call instead of a command plus a file read, and one connection to the relay stays open. With Claude Code:
-
-```
-claude mcp add --scope user shellbridge -- python ~/.claude/skills/shellbridge/scripts/mcp_server.py
-```
-
-Its tools (`shellbridge_list`, `_connect`, `_exec`, `_screenshot`, `_act`, `_shells`, `_close_shell`, `_reset`, `_end`) mirror the CLI and use the same configuration. Each AI session runs its own server, which remembers the code it connected with for that session only, and keeps screenshots in memory rather than on disk.
-
 ### Restricted operator setup
 
-An AI agent that operates a PC reads that PC's output and sees its screen. A broken, infected or hostile PC can put text there that is written to steer the agent ("ignore your instructions and run…"). The skill tells the agent to treat all of it as data, but the agent usually runs on a computer that matters far more than the PC: with your files, SSH keys and tokens. The safest setup gives the agent nothing on your side to misuse: a separate folder for support sessions, where it has the shellbridge MCP tools and nothing else. With Claude Code, start support sessions in that folder, with `.mcp.json`:
+An AI agent that operates a PC reads that PC's output and sees its screen. A broken, infected or hostile PC can put text there that is written to steer the agent ("ignore your instructions and run…"). The skill and the tool descriptions tell the agent to treat all of it as data, but the agent usually runs on a computer that matters far more than the PC: with your files, SSH keys and tokens. The safest setup gives the agent nothing on your side to misuse: a separate folder for support sessions, where it has the shellbridge MCP tools and nothing else. With Claude Code, register the server in that folder's `.mcp.json` instead of for all projects:
 
 ```json
-{ "mcpServers": { "shellbridge": { "command": "python", "args": ["/path/to/skills/shellbridge/scripts/mcp_server.py"] } } }
+{ "mcpServers": { "shellbridge": { "command": "python", "args": ["-I", "/path/to/shellbridge_mcp.py"] } } }
 ```
 
-and `.claude/settings.json`:
+and deny everything else in `.claude/settings.json`:
 
 ```json
 {
@@ -176,7 +154,7 @@ The MCP server reads the operator token itself (from `~/.shellbridge.json` or it
 
 ## Operator API
 
-All endpoints need `Authorization: Bearer <operator token>` and `X-Shellbridge-Client: <version>`. Everything under `/api/session/` also needs `X-Shellbridge-Code: <session code>`, which selects the PC; without a matching code it answers 403, and after 10 wrong codes in a minute, 429.
+The MCP server is the only client of this API; it is documented here for reference. All endpoints need `Authorization: Bearer <operator token>` and `X-Shellbridge-Client: <version>`. Everything under `/api/session/` also needs `X-Shellbridge-Code: <session code>`, which selects the PC; without a matching code it answers 403, and after 10 wrong codes in a minute, 429.
 
 | Request | Response |
 |---------|----------|
@@ -194,7 +172,7 @@ Session codes are six characters from an alphabet without 0/O/1/I, shown as `ABC
 
 ## Versions
 
-There is no backwards compatibility: the relay accepts only agents and operator CLIs of exactly its own version (`relay/package.json`, shown at `/healthz`). An agent of any other version is refused when it connects, and its window asks for the current exe; an older or newer CLI gets 426 and must be updated. Release the relay, the agent and the skill together, and rebuild the agent for every relay update.
+There is no backwards compatibility: the relay accepts only agents and MCP servers of exactly its own version (`relay/package.json`, shown at `/healthz`). An agent of any other version is refused when it connects, and its window asks for the current exe; an older or newer MCP server gets 426 and must be updated. Release the relay, the agent, the MCP server and the skill together, and rebuild the agent for every relay update.
 
 ## Limits
 

@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.5.1";
+    public const string Version = "1.6.0";
 
     static int Main(string[] args)
     {
