@@ -20,6 +20,9 @@ static class Ui
     /// <summary>Start with Windows is on or off now: the box shows it and can be clicked again.</summary>
     public static void AlwaysOn(bool on) => MainWindow.Post(() => MainWindow.SetAlwaysOn(on));
 
+    /// <summary>Whether the window lives in the notification area: closing hides it there.</summary>
+    public static void TrayMode(bool on) => MainWindow.Post(() => MainWindow.SetTrayMode(on));
+
     public static void Idle(UiState state, string status, string message) => MainWindow.Post(() => MainWindow.SetIdle(state, status, message));
 
     public static void DisableStart() => MainWindow.Post(MainWindow.DisableStart);
@@ -87,7 +90,7 @@ static unsafe class MainWindow
         "Press Start session when your helper asks for it. You will get a session code to give them; they cannot connect without it, and nothing happens until you start.";
     const string ConnectingText = "Connecting to the server… Your session code will appear here.";
     const string AlwaysOnText =
-        "This PC is always reachable: shellbridge starts with Windows and keeps this session on, with this code, so your helper can connect at any time. With it they can see this screen, use the mouse and keyboard, and run commands. Everything they do is listed below. Untick Start with Windows to turn this off.";
+        "This PC is always reachable: shellbridge starts with Windows and keeps this session on, with this code, so your helper can connect at any time. With it they can see this screen, use the mouse and keyboard, and run commands. Everything they do is listed below. Closing this window keeps shellbridge running in the notification area; untick Start with Windows to turn this off.";
     const string ConfirmAlwaysOn =
         "Make this PC always reachable?\n\nshellbridge will start with Windows, as administrator, and keep a session on with a code that stays the same. Your helper can then connect with that code at any time and see this screen, use the mouse and keyboard and run commands, without asking you first.\n\nUntick Start with Windows to turn it off; the code then stops working.";
     const string ActiveText =
@@ -100,7 +103,8 @@ static unsafe class MainWindow
     public static Action<bool>? AlwaysOnRequested;
 
     static readonly ConcurrentQueue<Action> Queue = new();
-    static IntPtr hwnd, list, button, alwaysOn, instance;
+    static IntPtr hwnd, list, button, alwaysOn, instance, trayIcon;
+    static bool trayMode, trayNotified;
     static IntPtr fontTitle, fontCode, fontBody, fontBodyBold, fontSmall, fontLabel;
     static uint dpi = 96;
     static SystemInfo info = null!;
@@ -109,7 +113,8 @@ static unsafe class MainWindow
     static int rows;
     static bool active;
 
-    public static void Create(SystemInfo systemInfo, bool minimized = false)
+    /// <param name="startHidden">Started with Windows: only the notification area icon shows.</param>
+    public static void Create(SystemInfo systemInfo, bool trayMode = false, bool startHidden = false)
     {
         info = systemInfo;
         instance = GetModuleHandleW(IntPtr.Zero);
@@ -121,6 +126,8 @@ static unsafe class MainWindow
         var icon = LoadImageW(instance, 32512, 1, 0, 0, 0x40 | 0x8000);
         if (icon == IntPtr.Zero) icon = LoadImageW(IntPtr.Zero, 32512, 1, 0, 0, 0x40 | 0x8000);
         var iconSmall = LoadImageW(instance, 32512, 1, 16, 16, 0x8000);
+        trayIcon = LoadImageW(instance, 32512, 1, GetSystemMetrics(49), GetSystemMetrics(50), 0); // SM_CXSMICON, SM_CYSMICON
+        if (trayIcon == IntPtr.Zero) trayIcon = iconSmall != IntPtr.Zero ? iconSmall : icon;
         fixed (char* cls = ClassName)
         {
             var wc = new WNDCLASSEXW
@@ -158,16 +165,11 @@ static unsafe class MainWindow
         SetAlwaysOn(Shellbridge.AlwaysOn.Code is not null);
         ApplyFonts();
         PlaceWindow();
-        if (minimized)
-        {
-            ShowWindow(hwnd, 7); // SW_SHOWMINNOACTIVE: started with Windows, on the taskbar
-        }
-        else
-        {
-            ShowWindow(hwnd, 1);
-            SetForegroundWindow(hwnd);
-            SetFocus(button);
-        }
+        SetTrayMode(trayMode);
+        if (startHidden && trayMode) return; // in the notification area until someone opens it
+        ShowWindow(hwnd, 1);
+        SetForegroundWindow(hwnd);
+        SetFocus(button);
     }
 
     public static int Run()
@@ -246,6 +248,21 @@ static unsafe class MainWindow
 
     public static void EnableStart() => EnableWindow(button, true);
 
+    public static void SetTrayMode(bool on)
+    {
+        trayMode = on;
+        if (on) Tray.Add(hwnd, trayIcon, "shellbridge: this PC is always reachable for remote support");
+        else Tray.Remove(hwnd);
+    }
+
+    /// <summary>Shows the window from the notification area (or from minimised) and brings it to the front.</summary>
+    static void Restore()
+    {
+        ShowWindow(hwnd, 9); // SW_RESTORE
+        SetForegroundWindow(hwnd);
+        SetFocus(button);
+    }
+
     public static void SetAlwaysOn(bool on)
     {
         SendMessageW(alwaysOn, 0x00F1 /* BM_SETCHECK */, on ? 1 : 0, IntPtr.Zero);
@@ -288,8 +305,26 @@ static unsafe class MainWindow
     {
         try
         {
+            if (msg == Tray.TaskbarCreated && msg != 0 && trayMode)
+            {
+                Tray.Add(h, trayIcon, "shellbridge: this PC is always reachable for remote support"); // Explorer restarted
+                return IntPtr.Zero;
+            }
             switch (msg)
             {
+                case Tray.CallbackMessage:
+                    var mouse = (uint)((long)lParam & 0xFFFF);
+                    if (mouse is 0x0202 or 0x0203) // WM_LBUTTONUP, WM_LBUTTONDBLCLK
+                    {
+                        Restore();
+                    }
+                    else if (mouse == 0x0205) // WM_RBUTTONUP
+                    {
+                        var command = Tray.ShowMenu(h);
+                        if (command == Tray.CommandOpen) Restore();
+                        else if (command == Tray.CommandQuit) DestroyWindow(h);
+                    }
+                    return IntPtr.Zero;
                 case WmAppDrain:
                     while (Queue.TryDequeue(out var action)) action();
                     return IntPtr.Zero;
@@ -331,9 +366,22 @@ static unsafe class MainWindow
                     SetBkMode(wParam, 1);
                     return GetStockObject(0); // WHITE_BRUSH
                 case WM_CLOSE:
+                    if (trayMode && Tray.Added)
+                    {
+                        // Always on: closing hides the window; the icon's menu quits.
+                        ShowWindow(h, 0); // SW_HIDE
+                        if (!trayNotified)
+                        {
+                            trayNotified = true;
+                            Tray.Notify(h, "shellbridge is still running",
+                                "This PC stays reachable for your helper. Click the shellbridge icon here to open it; untick Start with Windows to turn this off.");
+                        }
+                        return IntPtr.Zero;
+                    }
                     DestroyWindow(h);
                     return IntPtr.Zero;
                 case WM_DESTROY:
+                    Tray.Remove(h);
                     PostQuitMessage(0);
                     return IntPtr.Zero;
             }

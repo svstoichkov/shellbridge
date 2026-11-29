@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.9.0";
+    public const string Version = "1.10.0";
 
     static int Main(string[] args)
     {
@@ -37,7 +37,8 @@ static class Program
             else if (args[i] == "--key" && i + 1 < args.Length) key = args[++i];
             else if (args[i] == "--start") startNow = true;
             else if (args[i] == "--autostart") autostart = true; // started with Windows (the scheduled task)
-            else if (args[i] == "--show") show = true; // with --autostart: open the window instead of minimised
+            else if (args[i] == "--show") show = true; // with --autostart: open the window instead of the notification area
+            else if (args[i] == "--tray") trayFlag = true; // for testing: the always-on window behaviour without Start with Windows
             else if (args[i] == "--idle-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var m)) idleMinutes = Math.Clamp(m, 1, 1440);
             else if (args[i] == "--updated" && i + 1 < args.Length) updatedFrom = args[++i]; // set by the version this one replaced
         }
@@ -74,7 +75,9 @@ static class Program
             return 0; // the task outlived Start with Windows
         }
 
-        MainWindow.Create(info, minimized: autostart && !show);
+        // The always-on copy lives in the notification area: closing hides it, and at sign-in it starts there.
+        var tray = AlwaysOn.Active || trayFlag;
+        MainWindow.Create(info, trayMode: tray, startHidden: (autostart || trayFlag) && !show);
         MainWindow.AlwaysOnRequested = SetAlwaysOn;
         if (!Uri.TryCreate(relay, UriKind.Absolute, out var relayUri) || relayUri.Scheme is not ("wss" or "ws") || string.IsNullOrWhiteSpace(key))
         {
@@ -116,6 +119,7 @@ static class Program
                 if (AlwaysOn.RunningInstalled)
                 {
                     AlwaysOn.TakeInstance(false);
+                    Ui.TrayMode(true);
                     Session.End("Starting the always-on session…", "Restarting the session with the fixed code", UiState.Busy, "Starting…");
                     Session.Start();
                 }
@@ -131,6 +135,7 @@ static class Program
             {
                 var wasOn = Session.IsActive;
                 AlwaysOn.TurnOff();
+                Ui.TrayMode(trayFlag);
                 Ui.Activity("Start with Windows is off: the fixed code no longer works", "done");
                 if (wasOn)
                     Session.End(
@@ -147,6 +152,8 @@ static class Program
             Ui.AlwaysOn(AlwaysOn.Code is not null);
         }
     }
+
+    static bool trayFlag;
 
     static string BuildSetting(string name) =>
         typeof(Program).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()

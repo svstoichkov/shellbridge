@@ -44,7 +44,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.9.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.10.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -121,11 +121,11 @@ Copy `shellbridge.exe.sig` next to the exe at the relay's `EXE_PATH`. From then 
 The **Start with Windows** box at the bottom of the agent's window makes a PC always reachable. Ticking it needs an elevated agent (the box is greyed out otherwise) and a confirmation from the person at the PC. Then shellbridge:
 
 - copies itself to `C:\Program Files\shellbridge\shellbridge.exe`, where only administrators can change it;
-- registers a scheduled task, `shellbridge`, that starts that copy elevated, with no UAC prompt, whenever this user signs in (minimised; no time limit, on battery too);
+- registers a scheduled task, `shellbridge`, that starts that copy elevated, with no UAC prompt, whenever this user signs in (in the notification area; no time limit, on battery too);
 - generates a session code that stays the same, stored in `HKLM\SOFTWARE\shellbridge`;
 - hands over to the installed copy, which starts a session with that code at once and keeps it on: no end after an hour without activity.
 
-Give that code to your helper (or note it for your AI agent) once; it works until the box is unticked. Running the exe again while the always-on copy runs brings its window to the front. Updates install into Program Files. Unticking removes the task, the code and the installed copy (a copy still running is deleted at the next restart) and ends the session. The installed copy runs elevated, so it lives in Program Files: an elevated task pointing at Downloads would let any program swap the exe and get administrator rights. Only an administrator can turn it on; the task is for the account that ticked the box.
+Give that code to your helper (or note it for your AI agent) once; it works until the box is unticked. The always-on copy lives in the notification area: closing its window hides it there (the first time, a notification says so), clicking the icon opens it, and the icon's menu has Open and Quit (the PC is reachable again at the next sign-in). Windows 11 may put a new icon in the hidden overflow (^) at first. Running the exe again while the always-on copy runs brings its window to the front. Updates install into Program Files. Unticking removes the task, the code and the installed copy (a copy still running is deleted at the next restart) and ends the session. The installed copy runs elevated, so it lives in Program Files: an elevated task pointing at Downloads would let any program swap the exe and get administrator rights. Only an administrator can turn it on; the task is for the account that ticked the box.
 
 ## Operate a PC
 

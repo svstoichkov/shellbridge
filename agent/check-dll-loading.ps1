@@ -21,7 +21,8 @@ Copy-Item $Exe $planted
 function Get-AgentModules([string]$dir) {
     $env:__COMPAT_LAYER = 'RunAsInvoker'
     try {
-        $p = Start-Process (Join-Path $dir 'shellbridge.exe') -ArgumentList '--relay', $Relay, '--key', 'x', '--start' -PassThru
+        # --tray: the notification area icon too (shell32), as an always-on agent has it.
+        $p = Start-Process (Join-Path $dir 'shellbridge.exe') -ArgumentList '--relay', $Relay, '--key', 'x', '--start', '--tray' -PassThru
     } finally {
         Remove-Item Env:__COMPAT_LAYER
     }
