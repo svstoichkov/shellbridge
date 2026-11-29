@@ -44,7 +44,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.11.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.12.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -114,7 +114,7 @@ $pub = ./agent/sign.ps1 -KeyFile ~/shellbridge-update.key -PublicKey   # creates
 ./agent/sign.ps1 -KeyFile ~/shellbridge-update.key -Exe agent/publish/shellbridge.exe   # writes shellbridge.exe.sig
 ```
 
-Copy `shellbridge.exe.sig` next to the exe at the relay's `EXE_PATH`. From then on an agent checks `/downloads.json` when it starts, and again whenever the relay refuses its version: if the relay offers a newer exe as the version it accepts, the agent downloads it, checks the signature and the version inside the file, puts it in place of its own exe (it must be able to write to its folder, such as Downloads) and starts it. The window says it is updating and opens again by itself in a moment; if the person had pressed Start session, or a session was on, the new version starts a new session with a new code. If the relay refuses its version but does not offer a newer exe yet, it waits and looks again (after 15 s, then less and less often, up to every 5 minutes, and at once when Start session is pressed), and starts its session again if the relay goes back to accepting its version. So release in this order: put the new signed exe at `EXE_PATH` first, then restart the relay; agents refused by the new relay then find the update at once. If a download is wrong (no signature, a signature by another key, an older version, a folder it cannot write to), it says so, keeps the old exe, and tries again later. A lost key means a new key, and an exe built with it that every PC has to download by hand once.
+Copy `shellbridge.exe.sig` next to the exe at the relay's `EXE_PATH`. From then on an agent checks `/downloads.json` when it starts, every 15 minutes while no session is on (`--update-minutes N` for another interval; an open window that nobody uses would otherwise never hear of a new version), and whenever the relay refuses its version: if the relay offers a newer exe as the version it accepts, the agent downloads it, checks the signature and the version inside the file, puts it in place of its own exe (it must be able to write to its folder, such as Downloads) and starts it. The window says it is updating and opens again by itself in a moment; if the person had pressed Start session, or a session was on, the new version starts a new session with a new code, otherwise it opens idle, as before. If the relay refuses its version but does not offer a newer exe yet, it waits and looks again (after 15 s, then less and less often, up to every 5 minutes, and at once when Start session is pressed), and starts its session again if the relay goes back to accepting its version. So release in this order: put the new signed exe at `EXE_PATH` first, then restart the relay; agents refused by the new relay then find the update at once. If a download is wrong (no signature, a signature by another key, an older version, a folder it cannot write to), it says so, keeps the old exe, and tries again later. A lost key means a new key, and an exe built with it that every PC has to download by hand once.
 
 ## Start with Windows
 

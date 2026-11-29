@@ -178,6 +178,43 @@ static class Updater
         }
     }
 
+    /// <summary>
+    /// While no session is on, nothing connects to the relay, so nothing would tell the agent about a new version:
+    /// it looks every <paramref name="interval"/> and installs a newer one, without starting a session.
+    /// </summary>
+    public static async Task WatchWhileIdleAsync(TimeSpan interval)
+    {
+        if (!Enabled) return;
+        string? reported = null;
+        while (true)
+        {
+            await Task.Delay(interval);
+            lock (Gate)
+            {
+                if (waiting) continue; // a refused agent is already looking
+            }
+            if (Session.IsActive || Volatile.Read(ref installing) == 1 || Volatile.Read(ref busy) == 1) continue;
+            try
+            {
+                var (_, offer) = await FindAsync(TimeSpan.FromSeconds(15));
+                if (offer is null || Session.IsActive) continue;
+                await InstallAsync(offer, false); // returns only when the new version did not start
+                return;
+            }
+            catch (Exception e) when (e is ShellbridgeUpdateException)
+            {
+                if (e.Message != reported) Ui.Activity("Could not update automatically: " + e.Message, "failed");
+                reported = e.Message;
+                if (!Session.IsActive) Ui.Ready();
+                Ui.EnableStart();
+            }
+            catch (Exception)
+            {
+                // offline, or the relay is down: look again next time
+            }
+        }
+    }
+
     /// <summary>After an update: says so, and removes the previous exe once its process has exited.</summary>
     public static void Started(string? updatedFrom)
     {
@@ -369,13 +406,16 @@ static class Updater
         }
     }
 
-    /// <summary>Starts the new exe with the same settings, plus --start for a new session and --updated.</summary>
+    /// <summary>
+    /// Starts the new exe with the same settings, plus --start for a new session (or --idle: no session, even
+    /// for an always-on agent whose session was ended on purpose) and --updated.
+    /// </summary>
     static void Restart(string path, bool newSession)
     {
         var psi = new ProcessStartInfo(path) { UseShellExecute = false, WorkingDirectory = Environment.CurrentDirectory };
         for (var i = 0; i < commandLine.Length; i++)
         {
-            if (commandLine[i] == "--start") continue;
+            if (commandLine[i] is "--start" or "--idle") continue;
             if (commandLine[i] == "--updated")
             {
                 i++;
@@ -383,7 +423,7 @@ static class Updater
             }
             psi.ArgumentList.Add(commandLine[i]);
         }
-        if (newSession) psi.ArgumentList.Add("--start");
+        psi.ArgumentList.Add(newSession ? "--start" : "--idle");
         psi.ArgumentList.Add("--updated");
         psi.ArgumentList.Add(Program.Version);
         try

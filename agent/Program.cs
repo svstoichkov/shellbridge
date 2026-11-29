@@ -16,7 +16,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.11.0";
+    public const string Version = "1.12.0";
 
     static int Main(string[] args)
     {
@@ -30,6 +30,8 @@ static class Program
         var autostart = false;
         var show = false;
         var idleMinutes = 60;
+        var updateMinutes = 15;
+        var idleStart = false;
         string? updatedFrom = null;
         for (var i = 0; i < args.Length; i++)
         {
@@ -41,6 +43,8 @@ static class Program
             else if (args[i] == "--tray") trayFlag = true; // for testing: the always-on window behaviour without Start with Windows
             else if (args[i] == "--idle-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var m)) idleMinutes = Math.Clamp(m, 1, 1440);
             else if (args[i] == "--updated" && i + 1 < args.Length) updatedFrom = args[++i]; // set by the version this one replaced
+            else if (args[i] == "--idle") idleStart = true; // set by the updater: no session was on, so start none
+            else if (args[i] == "--update-minutes" && i + 1 < args.Length && int.TryParse(args[++i], out var u)) updateMinutes = Math.Clamp(u, 1, 1440);
         }
 
         var info = SystemInfo.Read();
@@ -68,7 +72,7 @@ static class Program
                     AlwaysOn.TakeInstance(false); // carry on as this copy
                 }
             }
-            startNow = true;
+            startNow = !idleStart; // an update while its session was ended on purpose does not start one
         }
         else if (autostart)
         {
@@ -99,6 +103,7 @@ static class Program
                 await Updater.CheckAtStartAsync(startNow);
                 if (startNow) Session.Start();
             });
+            _ = Updater.WatchWhileIdleAsync(TimeSpan.FromMinutes(updateMinutes));
         }
 
         var code = MainWindow.Run();
