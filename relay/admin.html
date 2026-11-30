@@ -225,7 +225,7 @@
             <div class="overlay" id="overlay" hidden>
               <p id="overlay-text"></p>
               <form class="codeform" id="code-form" hidden>
-                <p>Type the session code from this PC's shellbridge window to watch its screen. Once a helper has connected with the code, the panel doesn't need it again.</p>
+                <p>Type the session code from this PC's shellbridge window to watch its screen. This browser remembers it for this PC, also when the relay restarts.</p>
                 <input id="code" type="text" inputmode="text" autocomplete="off" spellcheck="false" maxlength="7" placeholder="ABC-123" aria-label="Session code">
                 <button class="btn primary" type="submit">Watch</button>
                 <div class="error" id="code-error" role="alert"></div>
@@ -281,6 +281,7 @@ const state = {
   ws: null,
   sessions: new Map(),
   selected: null,
+  selectedPc: null, // its pcKey, to find the same PC after a relay restart (its entries get new keys)
   events: new Map(), // id -> element, for the selected session
   retry: 0,
   // the live view this page asked for
@@ -360,7 +361,7 @@ function connect() {
     if (e.code === 4401) return showLogin('You were signed out.');
     // A refused upgrade looks like any other failure: check whether the sign-in is still good.
     const r = await fetch('/admin/me', { cache: 'no-store' }).catch(() => null);
-    if (r && r.status === 401) return showLogin('Your sign-in ended: it lasts 12 hours, and a relay restart ends it. Sign in again.');
+    if (r && r.status === 401) return showLogin('Your sign-in ended: it lasts 12 hours. Sign in again.');
     const wait = Math.min(1000 * 2 ** state.retry++, 15000);
     $('banner').textContent = 'Lost the connection to the relay. Reconnecting…';
     $('banner').hidden = false;
@@ -377,11 +378,23 @@ function onMessage(msg) {
     case 'hello':
       $('version').textContent = `shellbridge ${msg.version}`;
       state.sessions = new Map(msg.sessions.map((s) => [s.key, s]));
+      if (state.selected && !state.sessions.has(state.selected) && state.selectedPc) {
+        // The relay restarted: the same PC under its new key, and its live view again if it was on.
+        const list = [...state.sessions.values()].filter((s) => s.pcKey === state.selectedPc);
+        const same = list.find((s) => s.state === 'connected') || list[0];
+        if (same) {
+          if (state.watching === state.selected) state.watching = same.key;
+          state.selected = same.key;
+        }
+      }
       renderList();
       if (state.selected && state.sessions.has(state.selected)) {
         send({ t: 'subscribe', key: state.selected });
         renderHead();
-        if (state.watching === state.selected) sendWatch();
+        if (state.watching === state.selected) {
+          state.video.tried = null;
+          sendWatch();
+        }
       } else if (state.selected) {
         select(null);
       }
@@ -452,6 +465,7 @@ function select(key) {
   if (state.watching && state.watching !== key) stopWatching();
   if (key !== state.selected) closeRename();
   state.selected = key;
+  state.selectedPc = (key && state.sessions.get(key)?.pcKey) || null;
   state.events = new Map();
   $('events').replaceChildren();
   renderList();
@@ -664,6 +678,31 @@ const caps = { h264: false, checked: false };
 
 const NO_H264 = 'This browser cannot decode H.264 video, which the live view needs: use a current Chrome, Edge, Firefox or Safari.';
 
+// Session codes typed into the panel are kept in this browser by PC (`pcKey`, the same after a relay restart, which
+// forgets the codes the relay knew), and sent again when the relay asks for the code. One the PC refuses is dropped.
+const CODES = 'shellbridge.codes';
+
+function storedCodes() {
+  try {
+    const c = JSON.parse(localStorage.getItem(CODES) || '{}');
+    return c && typeof c === 'object' ? c : {};
+  } catch {
+    return {};
+  }
+}
+
+function storeCode(pc, code) {
+  if (!pc) return;
+  const c = storedCodes();
+  if (code) c[pc] = code;
+  else delete c[pc];
+  try {
+    localStorage.setItem(CODES, JSON.stringify(c));
+  } catch {
+    // not remembered
+  }
+}
+
 function sendWatch(code) {
   const v = state.video;
   send({ t: 'watch', key: state.watching, preset: v.preset, custom: v.preset === 'custom' ? v.custom : undefined, monitor: v.monitor, h264: caps.h264, code: code || undefined });
@@ -735,7 +774,7 @@ function startWatching(code) {
   if (!key) return;
   if (state.watching && state.watching !== key) stopWatching();
   state.watching = key;
-  state.video = { ...state.video, state: 'starting', error: null, blocked: false, needCode: false };
+  state.video = { ...state.video, state: 'starting', error: null, blocked: false, needCode: false, tried: code ? { code, stored: false } : null };
   $('video').hidden = false;
   $('preset').value = state.video.preset;
   resetPicture();
@@ -757,6 +796,23 @@ function stopWatching() {
 
 function onVideo(msg) {
   const v = state.video;
+  const pc = state.sessions.get(state.watching)?.pcKey;
+  const tried = v.tried;
+  v.tried = null;
+  if (msg.state === 'need_code') {
+    const stored = storedCodes()[pc];
+    if (!tried && typeof stored === 'string') {
+      v.tried = { code: stored, stored: true }; // the relay does not know it (yet): this browser does
+      sendWatch(stored);
+      return;
+    }
+    if (tried?.stored) {
+      storeCode(pc, null);
+      msg = { ...msg, error: 'The code this browser remembered for this PC no longer works: type the one in its window.' };
+    }
+  } else if (tried && msg.state !== 'off' && !tried.stored) {
+    storeCode(pc, tried.code); // accepted
+  }
   v.state = msg.state;
   v.error = msg.error || null;
   v.blocked = Boolean(msg.blocked);

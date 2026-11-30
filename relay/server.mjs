@@ -266,13 +266,27 @@ function publicInfo(s) {
  */
 const records = new Map();
 const pcNames = new Map(loadNames()); // PC id -> the name given in the panel
-const adminTokens = new Map(); // sha256 of a sign-in cookie -> expiry (ms)
 const loginFailures = [];
 let nextEventId = 1;
 let nextStream = 1;
 
 function sha256(text) {
   return crypto.createHash('sha256').update(String(text)).digest('hex');
+}
+
+/** A key for signing, derived from ADMIN_TOKEN: the same after a restart, different for each use. */
+function adminKey(use) {
+  return ADMIN_TOKEN ? crypto.createHash('sha256').update(`shellbridge ${use}\n${ADMIN_TOKEN}`).digest() : null;
+}
+const COOKIE_KEY = adminKey('admin cookie');
+const PC_KEY_KEY = adminKey('pc key');
+
+/**
+ * The panel's name for a PC that stays the same through relay restarts (records get new keys), so it can find the
+ * PC again and keep its session code in the browser; derived from the PC id, which it does not reveal.
+ */
+function pcKey(pc) {
+  return pc && PC_KEY_KEY ? crypto.createHmac('sha256', PC_KEY_KEY).update(pc).digest('base64url').slice(0, 22) : null;
 }
 
 function newRecord(pc, sid, secretValue, info, ip, connectedAt) {
@@ -376,6 +390,7 @@ function summary(rec) {
   const v = rec.video;
   return {
     key: rec.key,
+    pcKey: pcKey(rec.pc),
     name: pcNames.get(rec.pc) || null,
     host: rec.info.host,
     user: rec.info.user,
@@ -1074,14 +1089,13 @@ setInterval(() => {
     if (!times.length) upgradesByIp.delete(ip);
   }
   for (const a of adminWss.clients) {
-    if (!a.isAlive || !adminTokenValid(a.tokenHash)) {
+    if (!a.isAlive || a.signInExpires <= Date.now()) {
       a.terminate();
       continue;
     }
     a.isAlive = false;
     a.ping();
   }
-  for (const [hash, expires] of adminTokens) if (expires < Date.now()) adminTokens.delete(hash);
   pruneRecords();
 }, PING_MS).unref();
 
@@ -1584,14 +1598,26 @@ function cleanActions(list) {
 const ADMIN_HTML = ADMIN_TOKEN ? fs.readFileSync(new URL('./admin.html', import.meta.url), 'utf8') : '';
 const ADMIN_COOKIE = 'shellbridge_admin';
 
-function adminTokenHash(req) {
-  const m = new RegExp(`(?:^|;\\s*)${ADMIN_COOKIE}=([A-Za-z0-9_-]{20,100})`).exec(req.headers.cookie || '');
-  return m ? sha256(m[1]) : null;
+/**
+ * A sign-in cookie: its expiry and a random part, signed (HMAC-SHA256 with a key derived from ADMIN_TOKEN). The relay
+ * keeps nothing, so a sign-in lasts through a restart; changing ADMIN_TOKEN ends them all.
+ */
+function adminCookie(expires) {
+  const body = `${expires.toString(36)}.${crypto.randomBytes(16).toString('base64url')}`;
+  return `${body}.${crypto.createHmac('sha256', COOKIE_KEY).update(body).digest('base64url')}`;
 }
 
-function adminTokenValid(hash) {
-  const expires = hash && adminTokens.get(hash);
-  return Boolean(expires) && expires > Date.now();
+/** The request's sign-in, when its cookie's signature holds and it has not expired: {id (to find its panels), expires}. */
+function adminSignIn(req) {
+  const m = new RegExp(`(?:^|;\\s*)${ADMIN_COOKIE}=([0-9a-z]{1,12})\\.([A-Za-z0-9_-]{22})\\.([A-Za-z0-9_-]{43})(?:;|$)`).exec(req.headers.cookie || '');
+  if (!m || !COOKIE_KEY) return null;
+  // Compared as text: base64url's last character has bits that decoding ignores, so only the exact cookie counts.
+  const mac = Buffer.from(crypto.createHmac('sha256', COOKIE_KEY).update(`${m[1]}.${m[2]}`).digest('base64url'));
+  const given = Buffer.from(m[3]);
+  if (given.length !== mac.length || !crypto.timingSafeEqual(given, mac)) return null;
+  const expires = parseInt(m[1], 36);
+  if (!(expires > Date.now() && expires <= Date.now() + ADMIN_SESSION_MS)) return null;
+  return { id: sha256(m[2]), expires };
 }
 
 /** The request came from a page of this site: its Origin, when sent, names the host it was sent to. */
@@ -1643,8 +1669,7 @@ async function handleAdmin(req, res, url) {
       log('wrong admin password', clientIp(req));
       return json(res, 403, { error: 'Wrong password' });
     }
-    const token = crypto.randomBytes(32).toString('base64url');
-    adminTokens.set(sha256(token), Date.now() + ADMIN_SESSION_MS);
+    const token = adminCookie(Date.now() + ADMIN_SESSION_MS);
     log('admin signed in', clientIp(req));
     res.writeHead(204, {
       'Set-Cookie': `${ADMIN_COOKIE}=${token}; Path=/admin; Max-Age=${ADMIN_SESSION_MS / 1000}; HttpOnly; Secure; SameSite=Strict`,
@@ -1655,16 +1680,14 @@ async function handleAdmin(req, res, url) {
 
   if (path_ === '/admin/logout' && req.method === 'POST') {
     if (!sameOrigin(req)) return json(res, 403, { error: 'cross-site request' });
-    const hash = adminTokenHash(req);
-    if (hash) {
-      adminTokens.delete(hash);
-      for (const a of adminWss.clients) if (a.tokenHash === hash) a.close(4401, 'signed out');
-    }
+    // The cookie goes from this browser and its panels close; nothing is kept that would end a copy of it sooner.
+    const signIn = adminSignIn(req);
+    if (signIn) for (const a of adminWss.clients) if (a.signInId === signIn.id) a.close(4401, 'signed out');
     res.writeHead(204, { 'Set-Cookie': `${ADMIN_COOKIE}=; Path=/admin; Max-Age=0; HttpOnly; Secure; SameSite=Strict`, 'Cache-Control': 'no-store' });
     return res.end();
   }
 
-  if (!adminTokenValid(adminTokenHash(req))) return json(res, 401, { error: 'sign in first' });
+  if (!adminSignIn(req)) return json(res, 401, { error: 'sign in first' });
 
   if (path_ === '/admin/me' && read) return json(res, 200, { version: VERSION });
 
@@ -1682,7 +1705,9 @@ const adminWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
 adminWss.on('connection', (a, req) => {
   a.ip = clientIp(req);
-  a.tokenHash = adminTokenHash(req);
+  const signIn = adminSignIn(req);
+  a.signInId = signIn.id;
+  a.signInExpires = signIn.expires;
   a.subscribed = null;
   a.watching = null;
   a.isAlive = true;
@@ -1747,7 +1772,7 @@ server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://relay');
   if (url.pathname === '/admin/ws') {
     // The admin panel: its sign-in cookie, from a page of this site.
-    if (!ADMIN_TOKEN || !adminTokenValid(adminTokenHash(req)) || !req.headers.origin || !sameOrigin(req)) {
+    if (!ADMIN_TOKEN || !adminSignIn(req) || !req.headers.origin || !sameOrigin(req)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
