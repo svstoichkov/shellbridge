@@ -561,23 +561,23 @@ function thumb(ev) {
   return null;
 }
 
-function point(x, y) {
+function coords(x, y) {
   return `(${x}, ${y})`;
 }
 
 function describeAction(a) {
   switch (a.action) {
     case 'click':
-      return `${a.count === 2 ? 'Double-click' : a.button === 'right' ? 'Right-click' : a.button === 'middle' ? 'Middle-click' : 'Click'} at ${point(a.x, a.y)}`;
+      return `${a.count === 2 ? 'Double-click' : a.button === 'right' ? 'Right-click' : a.button === 'middle' ? 'Middle-click' : 'Click'} at ${coords(a.x, a.y)}`;
     case 'move':
-      return `Move to ${point(a.x, a.y)}`;
+      return `Move to ${coords(a.x, a.y)}`;
     case 'drag': {
       const p = a.points || [];
-      return `Drag ${p.length > 2 ? `through ${p.length} points ` : ''}from ${point(...(p[0] || []))} to ${point(...(p[p.length - 1] || []))}`;
+      return `Drag ${p.length > 2 ? `through ${p.length} points ` : ''}from ${coords(...(p[0] || []))} to ${coords(...(p[p.length - 1] || []))}`;
     }
     case 'scroll': {
       const n = a.amount ?? -3;
-      return `Scroll ${a.horizontal ? (n > 0 ? 'right' : 'left') : n > 0 ? 'up' : 'down'} ${Math.abs(n)} at ${point(a.x, a.y)}`;
+      return `Scroll ${a.horizontal ? (n > 0 ? 'right' : 'left') : n > 0 ? 'up' : 'down'} ${Math.abs(n)} at ${coords(a.x, a.y)}`;
     }
     case 'type':
       return h('span', {}, 'Type ', h('code', { text: a.text || '' }));
@@ -611,7 +611,7 @@ function renderEvent(ev) {
     case 'screenshot':
       if (ev.error) return h('article', { class: 'ev' }, head(ev, 'Screenshot', null, status('failed', 'bad')), h('div', { class: 'note', text: ev.error }));
       return h('article', { class: 'ev' },
-        head(ev, 'Screenshot', `${ev.width}×${ev.height} at ${point(ev.x, ev.y)}${ev.imageWidth !== ev.width ? `, sent at ${ev.imageWidth}×${ev.imageHeight}` : ''}`),
+        head(ev, 'Screenshot', `${ev.width}×${ev.height} at ${coords(ev.x, ev.y)}${ev.imageWidth !== ev.width ? `, sent at ${ev.imageWidth}×${ev.imageHeight}` : ''}`),
         thumb(ev));
     case 'input': {
       let st;
