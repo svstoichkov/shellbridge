@@ -140,11 +140,21 @@
   #lightbox img { max-width: 100%; max-height: 100%; }
   .banner { background: var(--warn-soft); color: var(--warn); padding: 6px 16px; font-size: 13px; border-bottom: 1px solid var(--line); }
 
-  @media (max-width: 820px) {
+  /* A phone (also turned sideways): one column, and the live view as wide as the screen and as tall as its picture. */
+  @media (max-width: 820px), (pointer: coarse) and (max-height: 500px) {
     .layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
     aside { border-right: none; border-bottom: 1px solid var(--line); max-height: 34vh; }
-    .stage { height: 40vh; }
     .head, #video, #events { padding-left: 16px; padding-right: 16px; }
+    /* --arh is the picture's height over its width (drawVideoFrame); 100cqw is the width inside #video's padding. */
+    #video { container-type: inline-size; }
+    .stage { height: 40vh; height: calc((100cqw + 32px) * var(--arh, 0.625)); max-height: 100vh; max-height: 100svh; margin: 0 -16px; border-radius: 0; }
+    .stage:has(#code-form:not([hidden])) { min-height: 280px; }
+    .stage.controlling { outline-offset: -2px; }
+    .stage:fullscreen { max-height: none; margin: 0; }
+    /* While the phone's keyboard is open: the live view at the top of the page, above the keyboard (see fitTyping). */
+    body.typing .top, body.typing .banner, body.typing aside, body.typing .head, body.typing #control-hint, body.typing #custom,
+    body.typing #preset, body.typing #monitor, body.typing #stats, body.typing #fullscreen { display: none; }
+    body.typing .stage { min-height: 0; }
   }
 </style>
 </head>
@@ -938,6 +948,7 @@ function drawVideoFrame(frame) {
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
     canvas.height = frame.displayHeight;
+    $('stage').style.setProperty('--arh', String(frame.displayHeight / frame.displayWidth)); // its height on a phone
   }
   ctx.drawImage(frame, 0, 0);
   frame.close();
@@ -1155,6 +1166,50 @@ function typesText(ev) {
 }
 kbd.addEventListener('keydown', (ev) => typesText(ev) && ev.stopPropagation());
 kbd.addEventListener('keyup', (ev) => typesText(ev) && ev.stopPropagation());
+
+// While the box has focus (the keyboard is open), a phone shows the live view at the top of the page with what was
+// above it hidden (body.typing), sized to fit above the keyboard: left alone, the keyboard opens over it. Android's
+// Back hides the keyboard without taking focus from the box, so once the view grows back the box lets go too.
+const phone = matchMedia('(max-width: 820px), (pointer: coarse) and (max-height: 500px)');
+const vv = window.visualViewport;
+const typing = { tallest: 0, open: false };
+
+/** The visible height in screen terms: a keyboard changes it, zooming in or out does not. */
+function viewHeight() {
+  return vv ? vv.height * vv.scale : innerHeight;
+}
+
+function fitTyping() {
+  const stage = $('stage');
+  stage.style.maxHeight = '';
+  if (!document.body.classList.contains('typing') || !phone.matches) return;
+  const view = vv ? vv.height : innerHeight;
+  const top = stage.getBoundingClientRect().top + scrollY;
+  stage.style.maxHeight = `${Math.max(80, Math.floor(view - top - 6))}px`;
+  const r = stage.getBoundingClientRect();
+  const viewTop = vv ? vv.offsetTop : 0;
+  if (r.top < viewTop || r.bottom > viewTop + view + 1) window.scrollTo(0, 0);
+}
+
+kbd.addEventListener('focus', () => {
+  document.body.classList.add('typing');
+  typing.tallest = viewHeight();
+  typing.open = false;
+  fitTyping();
+  window.scrollTo(0, 0);
+});
+kbd.addEventListener('blur', () => {
+  document.body.classList.remove('typing');
+  fitTyping();
+});
+(vv || window).addEventListener('resize', () => {
+  if (document.activeElement !== kbd) return;
+  const h = viewHeight();
+  typing.tallest = Math.max(typing.tallest, h);
+  if (h < typing.tallest - 120) typing.open = true;
+  else if (typing.open) return kbd.blur(); // the keyboard went away
+  fitTyping();
+});
 
 /** In full screen, Chrome and Edge can pass Windows, Alt+Tab and Esc to the page too. */
 function lockKeys() {
