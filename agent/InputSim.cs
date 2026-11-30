@@ -141,6 +141,50 @@ static unsafe class InputSim
     public static INPUT LiveKey(int scan, bool extended, bool up) =>
         Key(0, (ushort)scan, KeyScanCode | (extended ? KeyExtended : 0) | (up ? KeyUp : 0));
 
+    /// <summary>
+    /// Text typed on a phone's keyboard, a character at a time, 15 ms apart: an app that falls behind (Notepad
+    /// autocorrecting a word) reads every character-as-itself still waiting as the last one sent, and can take keys
+    /// before them. Letters, digits and spaces that need no Shift go as the keys that type them in the window in
+    /// front's keyboard layout; everything else as the character itself (KEYEVENTF_UNICODE): capitals (an added
+    /// Shift can be read too late), other alphabets, symbols (some are dead keys), emoji. False when Windows blocked some.
+    /// </summary>
+    public static bool SendLiveText(string text)
+    {
+        var front = GetForegroundWindow();
+        var layout = GetKeyboardLayout(front == IntPtr.Zero ? 0 : GetWindowThreadProcessId(front, out _));
+        var capsLock = (GetKeyState(0x14) & 1) != 0;
+        var sent = true;
+        var one = new List<INPUT>(4);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (ch < ' ') continue; // Enter and Backspace come as keys
+            one.Clear();
+            var key = char.IsLetterOrDigit(ch) || ch == ' ' ? VkKeyScanExW(ch, layout) : (short)-1;
+            var shift = ((key & 0x100) != 0) ^ (capsLock && char.IsLetter(ch));
+            if (key != -1 && (key & 0xFE00) == 0 && !shift)
+            {
+                var vk = (ushort)(key & 0xFF);
+                var scan = (ushort)MapVirtualKeyExW(vk, 0, layout);
+                one.Add(Key(vk, scan, 0));
+                one.Add(Key(vk, scan, KeyUp));
+            }
+            else
+            {
+                one.Add(Key(0, ch, KeyUnicode));
+                one.Add(Key(0, ch, KeyUnicode | KeyUp));
+                if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) // an emoji's two halves together
+                {
+                    one.Add(Key(0, text[++i], KeyUnicode));
+                    one.Add(Key(0, text[i], KeyUnicode | KeyUp));
+                }
+            }
+            sent &= SendLive(one);
+            Thread.Sleep(15);
+        }
+        return sent;
+    }
+
     /// <summary>Sends live control input; false when Windows blocked some of it (an elevated window, a secure desktop).</summary>
     public static bool SendLive(List<INPUT> inputs)
     {

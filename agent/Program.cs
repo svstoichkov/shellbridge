@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -16,7 +17,7 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.19.0";
+    public const string Version = "1.20.0";
 
     static int Main(string[] args)
     {
@@ -368,6 +369,10 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     volatile ScreenRegion? streamRegion;
     volatile bool controlling;
     bool controlBlockedReported;
+    TextFocusWatch? textFocus; // while a phone controls: whether a text field has focus, for its keyboard
+    // Control runs on a thread of its own, in order: typing from a phone is paced, which must not hold up the frames.
+    readonly BlockingCollection<JsonElement> controlQueue = new();
+    Thread? controlThread;
     // The routing id is random and never shown; the code is what the person reads out.
     string sid = Random(16);
     // With Start with Windows on, the PC's fixed code (and no idle end); otherwise a new one every session.
@@ -683,7 +688,12 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     });
                     break;
                 case "control":
-                    Control(m); // in order, here: each batch is a few SendInput events
+                    if (controlThread is null)
+                    {
+                        controlThread = new Thread(RunControl) { IsBackground = true, Name = "live control" };
+                        controlThread.Start();
+                    }
+                    controlQueue.Add(m.Clone());
                     break;
                 case "stream_refresh":
                     liveStream?.Refresh(); // a viewer joined or fell behind: the next frame gives the whole picture
@@ -1034,6 +1044,12 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         }
     }
 
+    void ReportTextFocus(bool editable) => TrySend(m =>
+    {
+        m.WriteString("t", "text_focus");
+        m.WriteBoolean("editable", editable);
+    }).GetAwaiter().GetResult();
+
     void StreamBlocked(string? error) => TrySend(m =>
     {
         m.WriteString("t", "stream_status");
@@ -1054,6 +1070,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         if (c is null) return;
         c.Cancel();
         streamRegion = null; // no live view, no control
+        textFocus?.Stop();
         var wasControlling = controlling;
         controlling = false;
         if (activity is not null && !ended)
@@ -1064,15 +1081,31 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         }
     }
 
+    void RunControl()
+    {
+        foreach (var m in controlQueue.GetConsumingEnumerable())
+        {
+            try
+            {
+                Control(m);
+            }
+            catch (Exception e)
+            {
+                if (!ended) Ui.Activity("Your helper's input failed: " + Describe(e), "error");
+            }
+        }
+    }
+
     /// <summary>
-    /// Live control from the admin panel: a batch of mouse and keyboard events, sent at once. Only while the live
-    /// view runs (positions are fractions of its frame). Not listed one by one: the window says that the helper
-    /// has control, and when they release it.
+    /// Live control from the admin panel: a batch of mouse and keyboard events, sent at once, and text typed on a
+    /// phone, a character at a time. Only while the live view runs (positions are fractions of its frame). Not
+    /// listed one by one: the window says that the helper has control, and when they release it.
     /// </summary>
     void Control(JsonElement m)
     {
         if (m.TryGetProperty("end", out var end) && end.ValueKind == JsonValueKind.True)
         {
+            textFocus?.Stop();
             if (!controlling) return;
             controlling = false;
             Ui.Activity("Your helper released control of the mouse and keyboard", "");
@@ -1088,7 +1121,27 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             Ui.Activity("Your helper took control of the mouse and keyboard", "");
             Ui.Status(UiState.Ok, "Your helper is controlling this PC");
         }
+        // A phone controlling asks whether a text field has focus, to open its keyboard.
+        if (m.TryGetProperty("textFocus", out var tf) && tf.ValueKind == JsonValueKind.True) (textFocus ??= new TextFocusWatch(ReportTextFocus)).Start();
+        else textFocus?.Stop();
+        if (UserSession.Helper)
+        {
+            try
+            {
+                Desktop.EnsureInteractive(); // onto the desktop showing: the sign-in, lock or UAC screen too
+            }
+            catch (InvalidOperationException)
+            {
+                // Flush reports it
+            }
+        }
         var inputs = new List<Win32.INPUT>();
+        var sent = true;
+        void Flush()
+        {
+            if (inputs.Count > 0) sent &= InputSim.SendLive(inputs);
+            inputs.Clear();
+        }
         var sas = false;
         foreach (var e in events.EnumerateArray())
         {
@@ -1109,20 +1162,13 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     inputs.Add(InputSim.LiveKey(scan, e.TryGetProperty("e", out var x) && x.ValueKind == JsonValueKind.True,
                         e.TryGetProperty("up", out var up) && up.ValueKind == JsonValueKind.True));
                     break;
+                case "text" when e.TryGetProperty("v", out var v) && v.ValueKind == JsonValueKind.String:
+                    Flush(); // what came before goes first
+                    sent &= InputSim.SendLiveText(v.GetString()!); // typed on a phone
+                    break;
                 case "sas":
                     sas = true;
                     break;
-            }
-        }
-        if (UserSession.Helper)
-        {
-            try
-            {
-                Desktop.EnsureInteractive(); // onto the desktop showing: the sign-in, lock or UAC screen too
-            }
-            catch (InvalidOperationException)
-            {
-                // SendLive reports it
             }
         }
         if (sas)
@@ -1131,7 +1177,8 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             if (UserSession.Helper && ServiceHost.SignalSas()) Ui.Activity("Your helper pressed Ctrl+Alt+Del", "");
             else Ui.Activity("Your helper tried Ctrl+Alt+Del, which needs Start with Windows", "blocked");
         }
-        if (inputs.Count > 0 && !InputSim.SendLive(inputs) && !controlBlockedReported)
+        Flush();
+        if (!sent && !controlBlockedReported)
         {
             controlBlockedReported = true;
             Ui.Activity("Windows blocked your helper's input (a window running as administrator, or a secure screen)", "blocked");

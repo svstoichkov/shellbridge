@@ -818,6 +818,7 @@ function unwatch(a) {
 // ---------------------------------------------------------------- admin panel: live control
 
 const MAX_CONTROL_EVENTS = 200; // per message from a panel
+const MAX_CONTROL_TEXT = 1000; // characters per text event (a phone's keyboard)
 
 /** Validates a panel's batch of control events: only known kinds and fields, numbers in range. */
 function cleanControl(list) {
@@ -830,6 +831,7 @@ function cleanControl(list) {
     else if ((e.k === 'down' || e.k === 'up') && [0, 1, 2].includes(e.b)) out.push({ k: e.k, b: e.b });
     else if (e.k === 'wheel' && Number.isInteger(e.d)) out.push({ k: 'wheel', d: n(e.d, -2400, 2400), h: e.h === true });
     else if (e.k === 'key' && Number.isInteger(e.s) && e.s > 0 && e.s < 0x80) out.push({ k: 'key', s: e.s, e: e.e === true, up: e.up === true });
+    else if (e.k === 'text' && typeof e.v === 'string' && e.v) out.push({ k: 'text', v: e.v.slice(0, MAX_CONTROL_TEXT) }); // typed on a phone
     else if (e.k === 'sas') out.push({ k: 'sas' }); // Ctrl+Alt+Del, sent by the service of a Start with Windows PC
   }
   return out;
@@ -837,7 +839,8 @@ function cleanControl(list) {
 
 /**
  * Mouse and keyboard from a panel that watches the session: forwarded to the agent with the code it accepted,
- * like the live view. One panel controls at a time: taking control takes it from another.
+ * like the live view. One panel controls at a time: taking control takes it from another. A phone's panel asks
+ * for `textFocus`: the agent then reports whether a text field has focus (text_focus), to open its keyboard.
  */
 function control(a, msg) {
   const rec = records.get(String(msg.key || ''));
@@ -860,7 +863,7 @@ function control(a, msg) {
     log('ctrl+alt+del', label(rec.session), a.ip);
     addEvent(rec, { kind: 'control', text: 'Sent Ctrl+Alt+Del' });
   }
-  send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events });
+  send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events, textFocus: msg.textFocus === true });
 }
 
 /** Control ends: the agent is told (when it still streams) and every panel watching learns it. */
@@ -1019,6 +1022,13 @@ wss.on('connection', (ws, req) => {
         v.error = v.blocked ? String(msg.error || 'The screen cannot be captured').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 300) : null;
         videoState(s.rec);
       }
+      return;
+    }
+    if (msg.t === 'text_focus') {
+      // Whether a text field has focus on the PC, for the phone that controls it.
+      const v = s.rec?.video;
+      const a = v?.controller;
+      if (a && a.readyState === a.OPEN) a.send(JSON.stringify({ t: 'text_focus', key: s.rec.key, editable: msg.editable === true }));
       return;
     }
     const replies = ['result', 'reset_done', 'end_ack', 'shot', 'input_done', 'verified', 'denied', 'failed', 'shell_list', 'shell_closed', 'stream_started', 'stream_stopped'];

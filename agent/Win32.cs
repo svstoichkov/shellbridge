@@ -292,6 +292,24 @@ static unsafe partial class Win32
     [LibraryImport("user32.dll")]
     public static partial uint MapVirtualKeyW(uint code, uint mapType);
 
+    [LibraryImport("user32.dll")]
+    public static partial short VkKeyScanExW(ushort ch, IntPtr layout);
+
+    [LibraryImport("user32.dll")]
+    public static partial uint MapVirtualKeyExW(uint code, uint mapType, IntPtr layout);
+
+    [LibraryImport("user32.dll")]
+    public static partial IntPtr GetKeyboardLayout(uint threadId);
+
+    [LibraryImport("user32.dll")]
+    public static partial short GetKeyState(int virtualKey);
+
+    [LibraryImport("user32.dll")]
+    public static partial IntPtr GetForegroundWindow();
+
+    [LibraryImport("user32.dll")]
+    public static partial uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
     // ---------------------------------------------------------------- wtsapi32
 
     [LibraryImport("wtsapi32.dll", SetLastError = true)]

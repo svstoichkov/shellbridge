@@ -101,6 +101,8 @@
   .stage:focus { outline: none; }
   .stage.controlling { outline: 2px solid var(--accent); outline-offset: 2px; }
   .stage.controlling canvas { cursor: default; touch-action: none; }
+  /* What a phone's keyboard types into: out of sight, 16px so iPhones do not zoom in on it. */
+  .stage .kbd { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; pointer-events: none; caret-color: transparent; }
   .vhint { color: var(--muted); font-size: 12.5px; margin: -2px 0 8px; }
   .custom { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin: -2px 0 8px; font-size: 13px; color: var(--muted); }
   .custom label { display: flex; gap: 6px; align-items: center; }
@@ -206,6 +208,7 @@
             <span class="stats" id="stats"></span>
             <span class="grow"></span>
             <button class="btn" id="control" type="button" disabled>Take control</button>
+            <button class="btn" id="keyboard" type="button" title="Opens your phone's keyboard to type on the PC. It is highlighted while a text field there has focus." hidden>Keyboard</button>
             <button class="btn" id="sas" type="button" title="Sends Ctrl+Alt+Del: the sign-in screen, or the security options. Only on a PC with Start with Windows on." hidden disabled>Ctrl+Alt+Del</button>
             <button class="btn" id="fullscreen" type="button">Full screen</button>
             <button class="btn" id="stop" type="button">Stop</button>
@@ -218,6 +221,7 @@
           <p class="vhint" id="control-hint" hidden>Your mouse and keyboard now go to this PC while the view has focus (click it). In full screen, keys like Windows, Alt+Tab and Esc do too (hold Esc to leave full screen). Ctrl+Alt+Del cannot be sent.</p>
           <div class="stage" id="stage" tabindex="0">
             <canvas id="canvas" width="16" height="9"></canvas>
+            <textarea class="kbd" id="kbd" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Typing for the PC"></textarea>
             <div class="overlay" id="overlay" hidden>
               <p id="overlay-text"></p>
               <form class="codeform" id="code-form" hidden>
@@ -398,6 +402,9 @@ function onMessage(msg) {
       break;
     case 'event':
       if (msg.key === state.selected) upsertEvent(msg.event);
+      break;
+    case 'text_focus':
+      onTextFocus(msg);
       break;
     case 'video':
       if (msg.key === state.watching) onVideo(msg);
@@ -798,6 +805,7 @@ function renderVideo() {
   const pc = state.sessions.get(state.watching || state.selected);
   $('sas').hidden = !(pc && pc.service);
   $('sas').disabled = v.state !== 'on';
+  renderKeyboard();
   $('control-hint').hidden = !control.on && v.control !== 'other';
   $('control-hint').classList.toggle('other', !control.on && v.control === 'other');
   if (!control.on && v.control === 'other') $('control-hint').textContent = 'Another admin panel has control of this PC. Take control to take it over.';
@@ -928,6 +936,8 @@ function setControl(on, tell = true) {
     releaseHeld();
     flushControl();
     if (tell && state.watching) send({ t: 'control', key: state.watching, end: true });
+    kb.editable = false;
+    if (document.activeElement === kbd) kbd.blur();
   }
   control.on = on;
   control.queue = [];
@@ -968,7 +978,7 @@ function flushControl() {
     control.move = null;
   }
   if (!control.queue.length || !state.watching) return;
-  send({ t: 'control', key: state.watching, events: control.queue.splice(0, 200) });
+  send({ t: 'control', key: state.watching, events: control.queue.splice(0, 200), textFocus: touch });
 }
 setInterval(() => control.on && flushControl(), 16);
 
@@ -978,7 +988,7 @@ canvas.addEventListener('pointermove', (ev) => {
 canvas.addEventListener('pointerdown', (ev) => {
   if (!control.on || ev.button > 2) return;
   ev.preventDefault();
-  $('stage').focus();
+  if (document.activeElement !== kbd) $('stage').focus(); // a phone's keyboard stays open
   try {
     canvas.setPointerCapture(ev.pointerId); // a drag that leaves the view still ends on the PC
   } catch {
@@ -1019,6 +1029,77 @@ $('stage').addEventListener('keyup', (ev) => onKey(ev, true));
 $('stage').addEventListener('blur', () => control.on && releaseHeld());
 window.addEventListener('blur', () => control.on && releaseHeld());
 
+// ---------------------------------------------------------------- a phone's keyboard
+
+// A phone types into a hidden box (#kbd), and what changes in it goes to the PC as text, Backspace and Enter: phone
+// keyboards give characters, words and suggestions rather than keys. While a phone controls, the PC reports whether
+// a text field has focus (text_focus). The keyboard then opens by itself where the browser allows that, Android
+// shortly after a tap on the view; an iPhone opens one only from a tap on the page, hence the Keyboard button.
+// The box keeps a few spaces before what is typed, so Backspace always has something to delete.
+const touch = matchMedia('(pointer: coarse)').matches;
+const kbd = $('kbd');
+const KBD_FILL = '        ';
+const kb = { last: KBD_FILL, composing: false, editable: false };
+
+function resetKeyboardBox() {
+  kbd.value = KBD_FILL;
+  kbd.setSelectionRange(KBD_FILL.length, KBD_FILL.length);
+  kb.last = KBD_FILL;
+}
+
+function openKeyboard() {
+  kbd.blur(); // focusing it anew is what brings the keyboard up
+  resetKeyboardBox();
+  kbd.focus({ preventScroll: true });
+}
+
+function renderKeyboard() {
+  $('keyboard').hidden = !(touch && control.on);
+  $('keyboard').classList.toggle('primary', kb.editable);
+}
+
+function onTextFocus(msg) {
+  if (!touch || !control.on || msg.key !== state.watching) return;
+  kb.editable = msg.editable === true;
+  if (kb.editable && document.activeElement !== kbd) openKeyboard();
+  else if (!kb.editable && document.activeElement === kbd) kbd.blur(); // the field lost focus: so does the keyboard
+  renderKeyboard();
+}
+
+function tapKey(scan) {
+  push({ k: 'key', s: scan, e: false, up: false });
+  push({ k: 'key', s: scan, e: false, up: true });
+}
+
+kbd.addEventListener('input', () => {
+  if (!control.on) return resetKeyboardBox();
+  const now = kbd.value;
+  const last = kb.last;
+  let same = 0;
+  while (same < now.length && same < last.length && now[same] === last[same]) same++;
+  if (same > 0 && /[\ud800-\udbff]/.test(last[same - 1])) same--; // not between the two halves of an emoji
+  // Deleted characters as Backspace, then the new text: a suggestion or correction replaces the end of a word.
+  for (let n = [...last.slice(same)].length; n > 0; n--) tapKey(0x0e);
+  now.slice(same).split('\n').forEach((part, i) => {
+    if (i) tapKey(0x1c); // Enter
+    if (part) push({ k: 'text', v: part });
+  });
+  kb.last = now;
+  // Kept while a word is being composed (Android); otherwise refilled once the spaces are deleted or it grows.
+  if (!kb.composing && (!now.startsWith(KBD_FILL) || now.includes('\n') || now.length > 200)) resetKeyboardBox();
+});
+kbd.addEventListener('compositionstart', () => (kb.composing = true));
+kbd.addEventListener('compositionend', () => (kb.composing = false));
+kbd.addEventListener('blur', resetKeyboardBox);
+// Keys that type go through the box; the others (arrows, Escape, shortcuts from a keyboard attached to a tablet)
+// go on to the stage, which sends them as keys.
+function typesText(ev) {
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) return false;
+  return ev.key.length === 1 || ev.isComposing || ev.keyCode === 229 || ['Backspace', 'Enter', 'Shift', 'CapsLock', 'Unidentified', 'Process', 'Dead'].includes(ev.key);
+}
+kbd.addEventListener('keydown', (ev) => typesText(ev) && ev.stopPropagation());
+kbd.addEventListener('keyup', (ev) => typesText(ev) && ev.stopPropagation());
+
 /** In full screen, Chrome and Edge can pass Windows, Alt+Tab and Esc to the page too. */
 function lockKeys() {
   const kb = navigator.keyboard;
@@ -1032,6 +1113,7 @@ document.addEventListener('fullscreenchange', () => {
 });
 
 $('control').addEventListener('click', () => setControl(!control.on));
+$('keyboard').addEventListener('click', openKeyboard);
 // Ctrl+Alt+Del cannot be typed through (Windows keeps it), so it is a button: the PC's service sends it.
 $('sas').addEventListener('click', () => {
   if (state.watching) send({ t: 'control', key: state.watching, events: [{ k: 'sas' }] });

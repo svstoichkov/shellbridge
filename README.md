@@ -44,7 +44,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.19.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.20.0:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"
@@ -180,7 +180,7 @@ With `ADMIN_TOKEN` set, the relay serves an admin panel at `/admin` for you, the
   - **Low, Medium, High** are fixed (10, 20 and 30 frames a second at 0.6, 1.5 and 4 Mbit/s, 960, 1280 and 1920 pixels wide), and **Custom** lets you pick the size (the screen's own size, or smaller of the same shape), frames a second and bitrate from lists (your browser remembers them).
 
   Changing the quality keeps control if you have it. The stats line shows frames a second, size, data rate, the stream's bitrate and the capture method. The panel needs a browser that decodes H.264 (WebCodecs: a current Chrome, Edge, Firefox or Safari); in any other, Live view stays off and says why. A PC without Windows' encoder (the N editions without the Media Feature Pack) cannot be watched, and the view says so. The code box adds the dash as you type. Without Start with Windows, the lock screen and UAC prompts cannot be captured, and the view says so until they are gone; with it, the view shows them and control works there too. The panel shows the relay's version in its lower left.
-- **Control, like remote desktop software**: Take control sends your mouse (moves, clicks, drags, the wheel) and keyboard to the PC while the live view has focus. Keys go as scan codes, so the PC's own keyboard layout decides what they type. In full screen, Chrome and Edge pass Windows, Alt+Tab and Esc to the PC too (hold Esc to leave full screen). One panel controls a PC at a time; the person's window says "Your helper is controlling this PC", and when control ends. Ctrl+Alt+Del is a button, which works on a PC with Start with Windows on (Windows lets only a service send it), and a non-elevated agent cannot control windows running as administrator.
+- **Control, like remote desktop software**: Take control sends your mouse (moves, clicks, drags, the wheel) and keyboard to the PC while the live view has focus. Keys go as scan codes, so the PC's own keyboard layout decides what they type. In full screen, Chrome and Edge pass Windows, Alt+Tab and Esc to the PC too (hold Esc to leave full screen). On a phone, the phone's keyboard types on the PC: it opens by itself when you tap a text field there (the PC reports which control has focus; Android allows this, an iPhone needs the Keyboard button, which is highlighted while a text field has focus), and closes when the field loses focus. One panel controls a PC at a time; the person's window says "Your helper is controlling this PC", and when control ends. Ctrl+Alt+Del is a button, which works on a PC with Start with Windows on (Windows lets only a service send it), and a non-elevated agent cannot control windows running as administrator.
 
 The panel's record of a PC lives only in the relay's memory, never on disk, and stays for two hours after its last session ends: up to 500 entries, 256 KB of each command or output, 8 MB of text and 20 screenshots per PC, 150 MB of screenshots in all. A restart of the relay clears it and signs you out. Sign-ins last 12 hours; 10 wrong passwords in a minute lock the sign-in for a minute. Watching does not count as activity, so a session still ends after an hour in which the helper sent nothing.
 
