@@ -25,6 +25,11 @@ if ((Test-Path $installer) -and -not (Get-Command vswhere.exe -ErrorAction Silen
     $env:PATH = "$installer;$env:PATH"
 }
 
+# The native libraries linked into the exe (libdatachannel, for the direct live view): built once.
+if (-not (Test-Path "$PSScriptRoot\native\vcpkg_installed\x64-windows-static\lib\datachannel.lib")) {
+    & "$PSScriptRoot\native\build.ps1"
+}
+
 dotnet publish "$PSScriptRoot\Shellbridge.Agent.csproj" -c Release -o $Output "-p:ShellbridgeRelay=$Relay" "-p:ShellbridgeAgentKey=$AgentKey" "-p:ShellbridgeUpdateKey=$UpdateKey"
 if ($LASTEXITCODE) { throw 'dotnet publish failed' }
 $exe = Join-Path $Output 'shellbridge.exe'

@@ -1,0 +1,12 @@
+{
+  "name": "shellbridge-native",
+  "version": "0",
+  "description": "Native libraries linked into shellbridge.exe: libdatachannel (WebRTC data channels) for the direct live view.",
+  "dependencies": [
+    {
+      "name": "libdatachannel",
+      "default-features": false
+    }
+  ],
+  "builtin-baseline": "bf086855388c1bc52e98f1144f9bfb7ec8e670b5"
+}

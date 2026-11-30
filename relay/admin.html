@@ -385,8 +385,12 @@ function send(msg) {
 
 function onMessage(msg) {
   switch (msg.t) {
+    case 'rtc':
+      onRtc(msg);
+      break;
     case 'hello':
       $('version').textContent = `shellbridge ${msg.version}`;
+      state.iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
       state.sessions = new Map(msg.sessions.map((s) => [s.key, s]));
       if (state.selected && !state.sessions.has(state.selected) && state.selectedPc) {
         // The relay restarted: the same PC under its new key, and its live view again if it was on.
@@ -794,6 +798,7 @@ function startWatching(code) {
 }
 
 function stopWatching() {
+  closeDirect();
   setControl(false, true);
   if (state.watching) send({ t: 'unwatch' });
   state.watching = null;
@@ -837,6 +842,7 @@ function onVideo(msg) {
   if (msg.monitor !== undefined) v.monitor = msg.monitor;
   if (msg.monitors) v.monitors = msg.monitors;
   v.control = msg.control || null;
+  if (v.state === 'on') startDirect();
   // Control stays while the stream restarts with new settings (state starting); it ends with the live view, or another panel takes it.
   if (control.on && (msg.state === 'off' || msg.state === 'need_code' || v.control === 'other')) setControl(false, false);
   renderVideo();
@@ -883,15 +889,15 @@ function renderVideo() {
 // acknowledged at once (`got`), which is how the relay's Auto sees whether this connection keeps up.
 const video = { decoder: null, codec: '', needKey: true, ts: 0 };
 
-function onFrame(buf) {
+function onFrame(buf, viaDirect = false) {
   if (!state.watching || buf.byteLength < 16) return;
   const dv = new DataView(buf);
   if (dv.getUint32(0) !== state.video.stream) return; // from an earlier stream
-  send({ t: 'got', key: state.watching, seq: dv.getUint32(4) });
+  if (!viaDirect) send({ t: 'got', key: state.watching, seq: dv.getUint32(4) });
   bytes += buf.byteLength - 8;
   const flags = dv.getUint8(9);
   const kbps = dv.getUint16(14, true);
-  carries = `${(kbps / 1000).toFixed(1)} Mbit/s${state.video.preset === 'auto' ? ' auto' : ''} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'}`;
+  carries = `${(kbps / 1000).toFixed(1)} Mbit/s${state.video.preset === 'auto' ? ' auto' : ''} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'} · ${viaDirect ? 'direct' : 'through the relay'}`;
   if (dv.getUint8(8) === 2) pushVideo(buf, flags);
 }
 
@@ -971,6 +977,84 @@ setInterval(() => {
   frames = 0;
   bytes = 0;
 }, 1000);
+
+// ---------------------------------------------------------------- direct live view (prototype)
+
+// Once the live view is on, the panel offers the PC a WebRTC connection, through the relay, which also passes the PC's
+// answer and both sides' candidates. When the data channel opens, the relay asks the agent to send the frames there
+// (only while this panel is the only viewer). They come as the agent's messages, in pieces of at most the channel's
+// message size, each with a first byte that is 1 on a frame's last piece. A connection that fails or closes leaves
+// the frames on the relay; it is tried again with the next stream (new settings, or the PC reconnecting).
+const direct = { pc: null, dc: null, key: null, stream: 0, parts: [], pending: [] };
+
+function startDirect() {
+  const key = state.watching;
+  if (!window.RTCPeerConnection || direct.pc || !key || direct.stream === state.video.stream) return;
+  const pc = new RTCPeerConnection({ iceServers: (state.iceServers || []).map((urls) => ({ urls })) });
+  const dc = pc.createDataChannel('video', { ordered: true });
+  dc.binaryType = 'arraybuffer';
+  Object.assign(direct, { pc, dc, key, stream: state.video.stream, parts: [], pending: [] });
+  pc.onicecandidate = (e) => {
+    if (e.candidate && e.candidate.candidate && direct.pc === pc) send({ t: 'rtc', key, candidate: { candidate: e.candidate.candidate, mid: e.candidate.sdpMid } });
+  };
+  pc.onconnectionstatechange = () => {
+    if (direct.pc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) closeDirect();
+  };
+  dc.onopen = () => direct.pc === pc && send({ t: 'direct', key, on: true });
+  dc.onclose = () => direct.pc === pc && closeDirect();
+  dc.onmessage = (e) => direct.pc === pc && onDirectPart(e.data);
+  pc.createOffer()
+    .then((offer) => pc.setLocalDescription(offer))
+    .then(() => direct.pc === pc && send({ t: 'rtc', key, desc: { type: 'offer', sdp: pc.localDescription.sdp } }))
+    .catch(() => closeDirect());
+}
+
+function closeDirect() {
+  const pc = direct.pc;
+  if (!pc) return;
+  if (direct.key === state.watching) send({ t: 'direct', key: direct.key, on: false });
+  Object.assign(direct, { pc: null, dc: null, key: null, parts: [], pending: [] });
+  try {
+    pc.close();
+  } catch {
+    // already closed
+  }
+}
+
+/** The agent's answer, or one of its candidates (held until the answer is in). */
+function onRtc(msg) {
+  const pc = direct.pc;
+  if (!pc || msg.key !== direct.key) return;
+  if (msg.desc) {
+    pc.setRemoteDescription(msg.desc)
+      .then(() => {
+        for (const c of direct.pending.splice(0)) pc.addIceCandidate(c).catch(() => {});
+      })
+      .catch(() => closeDirect());
+  } else if (msg.candidate) {
+    const c = { candidate: msg.candidate.candidate, sdpMid: msg.candidate.mid || '0' };
+    if (pc.remoteDescription) pc.addIceCandidate(c).catch(() => {});
+    else direct.pending.push(c);
+  }
+}
+
+/** A piece of a frame from the data channel: once it has the last one, the frame goes where the relay's would. */
+function onDirectPart(buf) {
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
+  const piece = new Uint8Array(buf);
+  direct.parts.push(piece.subarray(1));
+  if (piece[0] !== 1) return;
+  const size = direct.parts.reduce((n, p) => n + p.length, 0);
+  const frame = new Uint8Array(8 + size); // with the relay's header: this stream, sequence 0
+  new DataView(frame.buffer).setUint32(0, state.video.stream);
+  let at = 8;
+  for (const p of direct.parts) {
+    frame.set(p, at);
+    at += p.length;
+  }
+  direct.parts = [];
+  onFrame(frame.buffer, true);
+}
 
 // ---------------------------------------------------------------- live control
 

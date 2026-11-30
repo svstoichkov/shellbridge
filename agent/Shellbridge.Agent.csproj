@@ -33,6 +33,17 @@
     <NativeLibrary Include="delayimp.lib" />
   </ItemGroup>
 
+  <!-- Prototype, the direct live view (Direct.cs): libdatachannel and what it uses (libjuice, usrsctp, OpenSSL), static
+       libraries with the static C runtime from agent/native/build.ps1, linked into the exe. -->
+  <PropertyGroup>
+    <NativeLibs>$(MSBuildThisFileDirectory)native\vcpkg_installed\x64-windows-static\lib\</NativeLibs>
+  </PropertyGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="datachannel" />
+    <NativeLibrary Include="$(NativeLibs)datachannel.lib;$(NativeLibs)juice.lib;$(NativeLibs)usrsctp.lib;$(NativeLibs)libssl.lib;$(NativeLibs)libcrypto.lib" />
+    <NativeLibrary Include="iphlpapi.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;advapi32.lib;user32.lib" />
+  </ItemGroup>
+
   <!-- Deployment settings, passed by agent/build.ps1 (-p:ShellbridgeRelay=... -p:ShellbridgeAgentKey=... -p:ShellbridgeUpdateKey=...). -->
   <ItemGroup>
     <AssemblyMetadata Include="Shellbridge.Relay" Value="$(ShellbridgeRelay)" />

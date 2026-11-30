@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -365,6 +366,9 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     CancellationTokenSource? streamCts;
     LiveStream? liveStream;
     StreamSettings streamSettings = new(0, 1280, 20, 1_500_000, false, 1_500_000);
+    // The direct live view (prototype): a WebRTC connection with the watching panel; frames go there while the relay says so.
+    DirectLink? direct;
+    volatile bool directRoute, lastDirect;
     // Live control from the admin panel: positions arrive as fractions of the live view's frame, this region.
     volatile ScreenRegion? streamRegion;
     volatile bool controlling;
@@ -699,7 +703,17 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     liveStream?.Refresh(); // a viewer joined or fell behind: the next frame gives the whole picture
                     break;
                 case "stream_rate":
-                    liveStream?.SetRate(Math.Clamp(Int(m, "bitrate") ?? 0, 0, 20_000_000)); // Auto: what the viewers can take
+                    if (!directRoute) liveStream?.SetRate(Math.Clamp(Int(m, "bitrate") ?? 0, 0, 20_000_000)); // Auto: what the viewers can take
+                    break;
+                case "rtc":
+                    Direct(m);
+                    break;
+                case "stream_direct":
+                    var on = m.TryGetProperty("on", out var onEl) && onEl.ValueKind == JsonValueKind.True;
+                    directRoute = on;
+                    if (on) liveStream?.SetRate(0); // the relay's estimate is for its viewers: the direct path is measured here
+                    liveStream?.Refresh(); // the next frame, on the new path, gives the whole picture
+                    Trace.WriteLine(on ? "live view: direct" : "live view: through the relay");
                     break;
                 case "stream_stop":
                     StopStream("Your helper stopped watching your screen");
@@ -1029,11 +1043,14 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     void SendFrame(byte[] message)
     {
         while (frameAck.Wait(0)) { } // a late ack from before
-        SendBinary(message).GetAwaiter().GetResult();
+        var d = direct;
+        lastDirect = directRoute && d is not null && d.Send(message); // otherwise (not open, or failed) through the relay
+        if (!lastDirect) SendBinary(message).GetAwaiter().GetResult();
     }
 
     bool WaitForAck(CancellationToken token)
     {
+        if (lastDirect && direct is { } d) return d.WaitDrained(token);
         try
         {
             return frameAck.Wait(TimeSpan.FromSeconds(10), token);
@@ -1042,6 +1059,66 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// The relay passes on the panel's WebRTC offer (with the STUN servers), its candidates, or that it left (close).
+    /// The answer and this side's candidates go back the same way.
+    /// </summary>
+    void Direct(JsonElement m)
+    {
+        try
+        {
+            if (m.TryGetProperty("close", out var close) && close.ValueKind == JsonValueKind.True)
+            {
+                CloseDirect();
+            }
+            else if (m.TryGetProperty("desc", out var desc) && desc.ValueKind == JsonValueKind.Object
+                && desc.TryGetProperty("type", out var type) && type.GetString() == "offer"
+                && desc.TryGetProperty("sdp", out var sdp) && sdp.GetString() is { } offer)
+            {
+                CloseDirect();
+                var servers = m.TryGetProperty("iceServers", out var ice) && ice.ValueKind == JsonValueKind.Array
+                    ? ice.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null)
+                        .OfType<string>().Where(u => u.StartsWith("stun:", StringComparison.Ordinal)).Take(4).ToList()
+                    : [];
+                direct = DirectLink.Create(offer, servers,
+                    (answer, kind) => _ = TrySend(w =>
+                    {
+                        w.WriteString("t", "rtc");
+                        w.WriteStartObject("desc");
+                        w.WriteString("type", kind);
+                        w.WriteString("sdp", answer);
+                        w.WriteEndObject();
+                    }),
+                    (cand, mid) => _ = TrySend(w =>
+                    {
+                        w.WriteString("t", "rtc");
+                        w.WriteStartObject("candidate");
+                        w.WriteString("candidate", cand);
+                        w.WriteString("mid", mid);
+                        w.WriteEndObject();
+                    }),
+                    () => liveStream?.Refresh()); // the frames are back on the relay: a whole picture there
+            }
+            else if (m.TryGetProperty("candidate", out var cand) && cand.ValueKind == JsonValueKind.Object
+                && cand.TryGetProperty("candidate", out var c) && c.GetString() is { Length: > 0 } candidate)
+            {
+                direct?.AddCandidate(candidate, cand.TryGetProperty("mid", out var mid) ? mid.GetString() ?? "" : "");
+            }
+        }
+        catch (Exception e)
+        {
+            Trace.WriteLine("direct live view: " + Describe(e));
+        }
+    }
+
+    void CloseDirect()
+    {
+        directRoute = false;
+        var d = direct;
+        direct = null;
+        d?.Dispose();
     }
 
     void ReportTextFocus(bool editable) => TrySend(m =>
@@ -1067,6 +1144,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             streamCts = null;
             liveStream = null;
         }
+        CloseDirect();
         if (c is null) return;
         c.Cancel();
         streamRegion = null; // no live view, no control

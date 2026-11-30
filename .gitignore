@@ -4,3 +4,4 @@ publish/
 node_modules/
 __pycache__/
 testvm/shared/
+agent/native/vcpkg_installed/
