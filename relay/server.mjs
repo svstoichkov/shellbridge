@@ -15,6 +15,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import { WebSocketServer } from 'ws';
 
 // The relay accepts only agents and MCP servers of exactly this version: no backwards compatibility.
@@ -28,12 +29,22 @@ const EXE_PATH = process.env.EXE_PATH || '';
 // Optional: a JSON file for the names given to PCs in the admin panel, the only thing the panel keeps on
 // disk. Without it the names last until the relay restarts.
 const NAMES_FILE = process.env.NAMES_FILE || '';
-// The direct live view (prototype): STUN servers the panel and the agent ask for their public addresses (WebRTC),
-// comma-separated stun: URLs. None: they try only their own addresses, which reach each other on the same network.
+// The direct live view (prototype). STUN: the relay answers STUN binding requests on this UDP port (0: off), and the
+// panel and the agent ask it at the host they reach the relay by, to learn their public addresses; ICE_SERVERS adds
+// other stun: URLs. TURN (optional): coturn with use-auth-secret, for the turn:/turns: URLs in TURN_URLS; the relay
+// gives both sides credentials for TURN_TTL_S, made with TURN_SECRET (coturn's static-auth-secret).
+const STUN_PORT = Number(process.env.STUN_PORT ?? 3478);
 const ICE_SERVERS = String(process.env.ICE_SERVERS || '')
   .split(',')
   .map((u) => u.trim())
   .filter((u) => /^stun:[A-Za-z0-9.-]+(:\d{1,5})?$/.test(u));
+const TURN_URLS = String(process.env.TURN_URLS || '')
+  .split(',')
+  .map((u) => u.trim())
+  .filter((u) => /^turns?:[A-Za-z0-9.-]+(:\d{1,5})?(\?transport=(udp|tcp))?$/.test(u));
+const TURN_SECRET = secret('TURN_SECRET', { optional: true });
+const TURN_TTL_S = 12 * 3600;
+const STUN_PER_IP_S = 20; // binding requests a second answered from one address
 
 const MAX_SESSIONS = 20;
 // The agent key is built into every downloadable exe, so anyone can open /agent: these keep
@@ -311,7 +322,7 @@ function newRecord(pc, sid, secretValue, info, ip, connectedAt) {
     knownCode: null,
     operatorAt: null,
     events: [],
-    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'auto', monitor: 0, monitors: [], error: null, controller: null, refreshAt: 0, custom: { ...VIDEO_PRESETS.medium }, seq: 0, rate: 0, rateDownAt: 0, rtcPanel: null, direct: null },
+    video: { state: 'off', viewers: new Set(), stream: 0, preset: 'auto', monitor: 0, monitors: [], error: null, controller: null, refreshAt: 0, custom: { ...VIDEO_PRESETS.medium }, seq: 0, rate: 0, rateDownAt: 0, routeKey: null, controlDirect: null },
   };
 }
 
@@ -600,6 +611,7 @@ async function startStream(rec) {
     const r = await request(s, { t: 'stream_start', code: rec.knownCode, monitor: v.monitor, ...settings }, 15_000);
     if (v.stream !== stream) return; // stopped or changed meanwhile
     v.state = 'on';
+    routeChanged(rec);
     v.monitors = Array.isArray(r.monitors)
       ? r.monitors.slice(0, 16).map((m) => ({ x: Number(m.x) || 0, y: Number(m.y) || 0, width: Number(m.width) || 0, height: Number(m.height) || 0, primary: m.primary === true }))
       : [];
@@ -622,7 +634,9 @@ function stopStream(rec) {
   const v = rec.video;
   if (v.state === 'off') return;
   if (v.controller) endControl(rec, false); // the agent ends control with the stream itself
-  v.direct = v.rtcPanel = null; // the agent closes its peer connection with the stream
+  // The agent closes its peer connections with the stream.
+  v.routeKey = v.controlDirect = null;
+  for (const a of v.viewers) a.directOpen = false;
   v.state = 'off';
   v.stream = 0;
   v.error = null;
@@ -659,7 +673,7 @@ function onFrame(s, data) {
   const now = Date.now();
   let ready = false; // a viewer waits for a keyframe and could take one now
   for (const a of v.viewers) {
-    if (a.readyState !== a.OPEN) continue;
+    if (a.readyState !== a.OPEN || a.directOpen) continue; // a direct viewer gets them from the agent
     const oldest = a.inflight?.size ? a.inflight.values().next().value.at : null;
     if (a.needFull && !whole) {
       if (oldest === null && a.bufferedAmount < MAX_VIEWER_BUFFER) ready = true;
@@ -723,14 +737,16 @@ function got(a, msg) {
 function rateTick(rec) {
   const v = rec.video;
   if (v.state !== 'on' || v.preset !== 'auto' || !v.viewers.size || !rec.session || !rec.knownCode) return;
-  if (v.direct) return; // its frames do not pass here: the agent measures the direct path itself
+  // Only the viewers whose frames pass here: the agent measures the direct ones itself.
+  const relayed = [...v.viewers].filter((a) => !a.directOpen);
+  if (!relayed.length) return;
   const now = Date.now();
   let cut = Infinity;
   let hold = now < (v.holdUntil || 0);
   let drain = 0; // after a cut to what a viewer received: how long its queue needs
   let anySkipped = false;
   let maxLag = 0;
-  for (const a of v.viewers) {
+  for (const a of relayed) {
     const through = ((a.acked || 0) * 8 * 1000) / RATE_TICK_MS;
     a.acked = 0;
     const lag = a.delay != null && a.minDelay != null ? Math.max(0, a.delay - a.minDelay) : 0;
@@ -804,6 +820,7 @@ async function watch(a, msg) {
     }
   }
   if (!rec.knownCode) return reply({ state: 'need_code' });
+  const again = a.watching === rec.key && rec.video.viewers.has(a); // new settings from a viewer: its direct channel stays
   if (a.watching && a.watching !== rec.key) unwatch(a);
   a.watching = rec.key;
   a.needFull = true;
@@ -812,7 +829,8 @@ async function watch(a, msg) {
   a.delay = a.minDelay = null;
   const v = rec.video;
   v.viewers.add(a);
-  if (v.direct && v.direct !== a) directOff(rec); // frames go direct to one panel only
+  if (!again) a.directOpen = false;
+  routeChanged(rec);
   const preset = msg.preset === 'custom' || Object.hasOwn(VIDEO_PRESETS, msg.preset) ? msg.preset : v.preset;
   const custom = preset === 'custom' ? cleanCustom(msg.custom, v.custom) : v.custom;
   const customChanged = preset === 'custom' && JSON.stringify(custom) !== JSON.stringify(v.custom);
@@ -834,16 +852,12 @@ function unwatch(a) {
   a.watching = null;
   if (!rec) return;
   if (rec.video.controller === a) endControl(rec, true);
-  if (rec.video.direct === a) directOff(rec);
-  if (rec.video.rtcPanel === a) {
-    rec.video.rtcPanel = null;
-    if (rec.session && rec.knownCode) send(rec.session.ws, { t: 'rtc', id: crypto.randomUUID(), code: rec.knownCode, close: true });
-  }
+  if (rec.session && rec.knownCode) send(rec.session.ws, { t: 'rtc', id: crypto.randomUUID(), code: rec.knownCode, viewer: a.vid, close: true });
   a.directOpen = false;
   rec.video.viewers.delete(a);
   if (rec.video.viewers.size === 0) stopStream(rec);
   else {
-    maybeDirect(rec); // the one left may have its channel open
+    routeChanged(rec);
     adminChanged(rec);
   }
 }
@@ -859,25 +873,37 @@ function cleanCandidate(c) {
   return { candidate: c.candidate, mid: String(c.mid ?? '').slice(0, 32) };
 }
 
+/** What ICE needs, for the panel (hello) and the agent (with an offer): this relay's STUN port, other STUN, TURN. */
+function iceConfig() {
+  const ice = { stunPort: STUN_PORT || null, stun: ICE_SERVERS };
+  if (TURN_URLS.length && TURN_SECRET) {
+    // coturn's use-auth-secret: the username is the expiry, the password its HMAC with the shared secret.
+    const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_S}:shellbridge`;
+    ice.turn = { urls: TURN_URLS, username, credential: crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64') };
+  }
+  return ice;
+}
+
 /**
- * The direct live view: the panel watching a PC offers a WebRTC connection (a data channel), passed to the agent with
- * the code it accepted and the STUN servers; the agent's answer and both sides' candidates go back the same way. The
- * relay only introduces them: once the panel's channel is open and it is the only viewer, the agent sends the frames
- * there instead (stream_direct). Another viewer, the channel closing or the panel leaving puts them back here.
+ * The direct live view: a panel watching a PC offers it a WebRTC connection (a data channel). The relay passes the
+ * offer to the agent with the code it accepted, the panel's viewer id and what ICE needs; the agent's answer and both
+ * sides' candidates go back the same way, by viewer id. The agent keeps one connection per panel. A panel says when
+ * its channel opens or closes (`direct`); the agent sends frames over the open channels, and here only while a viewer
+ * without one remains (stream_route). The controlling panel's mouse and keyboard go over its channel too once the
+ * agent knows it (control_direct); control is still taken and released here, and Ctrl+Alt+Del always comes here.
  */
 function rtcFromPanel(a, msg) {
   const rec = records.get(String(msg.key || ''));
   if (!rec || a.watching !== rec.key || !rec.session || !rec.knownCode || rec.video.state === 'off') return;
-  const v = rec.video;
-  const out = { t: 'rtc', id: crypto.randomUUID(), code: rec.knownCode };
-  if (msg.desc && msg.desc.type === 'offer' && typeof msg.desc.sdp === 'string' && msg.desc.sdp.length <= MAX_SDP) {
-    if (v.direct && v.direct !== a) directOff(rec);
-    if (v.rtcPanel && v.rtcPanel !== a) v.rtcPanel.directOpen = false; // the agent has one peer connection: this one replaces it
-    v.rtcPanel = a;
-    a.directOpen = false;
+  const out = { t: 'rtc', id: crypto.randomUUID(), code: rec.knownCode, viewer: a.vid };
+  if (msg.close === true) {
+    out.close = true; // the panel gave up on this attempt
+    setDirect(rec, a, false);
+  } else if (msg.desc && msg.desc.type === 'offer' && typeof msg.desc.sdp === 'string' && msg.desc.sdp.length <= MAX_SDP) {
+    setDirect(rec, a, false); // the agent replaces this panel's connection
     out.desc = { type: 'offer', sdp: msg.desc.sdp };
-    out.iceServers = ICE_SERVERS;
-  } else if (v.rtcPanel === a && cleanCandidate(msg.candidate)) {
+    out.ice = iceConfig();
+  } else if (cleanCandidate(msg.candidate)) {
     out.candidate = cleanCandidate(msg.candidate);
   } else {
     return;
@@ -885,11 +911,11 @@ function rtcFromPanel(a, msg) {
   send(rec.session.ws, out);
 }
 
-/** From the agent: its answer, or one of its candidates, for the panel that made the offer. */
+/** From the agent: its answer, or one of its candidates, for the panel (viewer) that made the offer. */
 function rtcFromAgent(s, msg) {
   const rec = s.rec;
-  const a = rec?.video.rtcPanel;
-  if (!a || a.readyState !== a.OPEN || a.watching !== rec.key) return;
+  const a = rec && [...rec.video.viewers].find((x) => x.vid === msg.viewer);
+  if (!a || a.readyState !== a.OPEN) return;
   const out = { t: 'rtc', key: rec.key };
   if (msg.desc && msg.desc.type === 'answer' && typeof msg.desc.sdp === 'string' && msg.desc.sdp.length <= MAX_SDP) out.desc = { type: 'answer', sdp: msg.desc.sdp };
   else if (cleanCandidate(msg.candidate)) out.candidate = cleanCandidate(msg.candidate);
@@ -897,32 +923,77 @@ function rtcFromAgent(s, msg) {
   a.send(JSON.stringify(out));
 }
 
-/** The panel's data channel opened (on) or closed: frames go direct only to the one viewer that has it open. */
+/** The panel's data channel opened (on) or closed. */
 function directFromPanel(a, msg) {
   const rec = records.get(String(msg.key || ''));
   if (!rec || a.watching !== rec.key || !rec.session || !rec.knownCode) return;
-  a.directOpen = msg.on === true && rec.video.rtcPanel === a;
-  if (a.directOpen) maybeDirect(rec);
-  else if (rec.video.direct === a) directOff(rec);
+  setDirect(rec, a, msg.on === true);
 }
 
-/** Frames go direct when the only viewer has its data channel open. */
-function maybeDirect(rec) {
-  const v = rec.video;
-  const a = v.rtcPanel;
-  if (!a || !a.directOpen || v.viewers.size !== 1 || !v.viewers.has(a) || v.direct === a || v.state === 'off') return;
-  if (!rec.session || !rec.knownCode) return;
-  v.direct = a;
-  send(rec.session.ws, { t: 'stream_direct', id: crypto.randomUUID(), code: rec.knownCode, on: true });
-  log('live view direct', label(rec.session), a.ip);
+function setDirect(rec, a, on) {
+  if (Boolean(a.directOpen) === on) return;
+  a.directOpen = on;
+  // Frames for it pass here again from a keyframe; while direct, nothing here waits for its receipts.
+  a.needFull = !on;
+  a.inflight = new Map();
+  a.unacked = 0;
+  routeChanged(rec);
+  controlRoute(rec);
 }
 
-function directOff(rec) {
+/** Tells the agent where frames go: over the open channels (by viewer), and here while a viewer without one remains. */
+function routeChanged(rec) {
   const v = rec.video;
-  if (!v.direct) return;
-  v.direct = null;
-  if (rec.session && rec.knownCode) send(rec.session.ws, { t: 'stream_direct', id: crypto.randomUUID(), code: rec.knownCode, on: false });
-  if (rec.session) log('live view through the relay', label(rec.session));
+  if (v.state === 'off' || !rec.session || !rec.knownCode) return;
+  const direct = [...v.viewers].filter((a) => a.directOpen).map((a) => a.vid).sort();
+  const relay = [...v.viewers].some((a) => !a.directOpen);
+  const key = JSON.stringify([direct, relay]);
+  if (v.routeKey === key) return;
+  v.routeKey = key;
+  send(rec.session.ws, { t: 'stream_route', id: crypto.randomUUID(), code: rec.knownCode, direct, relay });
+  log('live view route', label(rec.session), `direct=${direct.length}`, `relay=${relay}`);
+}
+
+/** The controlling panel's mouse and keyboard go over its channel while it has one open. */
+function controlRoute(rec) {
+  const v = rec.video;
+  const want = v.controller && v.controller.directOpen ? v.controller.vid : null;
+  if (v.controlDirect === want || !rec.session || !rec.knownCode) return;
+  v.controlDirect = want;
+  send(rec.session.ws, { t: 'control_direct', id: crypto.randomUUID(), code: rec.knownCode, viewer: want });
+}
+
+// ---------------------------------------------------------------- STUN (direct live view, prototype)
+
+/**
+ * Answers STUN binding requests (RFC 8489) with the address and port they came from (XOR-MAPPED-ADDRESS), which is
+ * how the panel and the agent learn their public addresses for ICE. Nothing else: no authentication, no relaying;
+ * at most STUN_PER_IP_S requests a second from one address. IPv4 only.
+ */
+function startStun() {
+  if (!STUN_PORT) return;
+  const counts = new Map();
+  setInterval(() => counts.clear(), 1000).unref();
+  const sock = dgram.createSocket('udp4');
+  sock.on('error', (e) => log('stun:', e.message));
+  sock.on('message', (req, from) => {
+    if (req.length < 20 || req.readUInt16BE(0) !== 0x0001 || req.readUInt32BE(4) !== 0x2112a442 || req.readUInt16BE(2) + 20 !== req.length) return;
+    const n = (counts.get(from.address) || 0) + 1;
+    counts.set(from.address, n);
+    if (n > STUN_PER_IP_S || counts.size > 10_000) return;
+    const res = Buffer.alloc(32);
+    res.writeUInt16BE(0x0101, 0); // binding success
+    res.writeUInt16BE(12, 2);
+    req.copy(res, 4, 4, 20); // magic cookie and transaction id
+    res.writeUInt16BE(0x0020, 20); // XOR-MAPPED-ADDRESS
+    res.writeUInt16BE(8, 22);
+    res.writeUInt16BE(0x0001, 24); // IPv4
+    res.writeUInt16BE(from.port ^ 0x2112, 26);
+    const ip = from.address.split('.').map(Number);
+    res.writeUInt32BE((((ip[0] << 24) | (ip[1] << 16) | (ip[2] << 8) | ip[3]) ^ 0x2112a442) >>> 0, 28);
+    sock.send(res, from.port, from.address);
+  });
+  sock.bind(STUN_PORT);
 }
 
 // ---------------------------------------------------------------- admin panel: live control
@@ -956,8 +1027,10 @@ function control(a, msg) {
   const rec = records.get(String(msg.key || ''));
   if (!rec || a.watching !== rec.key || !rec.session || !rec.knownCode || rec.video.state === 'off') return; // on, or restarting with new settings
   const v = rec.video;
+  // The panel's control session and batch number: the agent runs batches in order (they may also come direct).
+  const order = Number.isInteger(msg.epoch) && Number.isInteger(msg.seq) && msg.seq >= 0 ? { epoch: msg.epoch, seq: msg.seq } : {};
   if (msg.end === true) {
-    if (v.controller === a) endControl(rec, true);
+    if (v.controller === a) endControl(rec, true, order);
     return;
   }
   const events = cleanControl(msg.events);
@@ -969,19 +1042,21 @@ function control(a, msg) {
     addEvent(rec, { kind: 'control', text: `Took control of the mouse and keyboard (admin panel, ${a.ip})` });
     videoState(rec);
   }
+  controlRoute(rec); // after this batch: the rest over its channel, if it has one
   if (events.some((e) => e.k === 'sas')) {
     log('ctrl+alt+del', label(rec.session), a.ip);
     addEvent(rec, { kind: 'control', text: 'Sent Ctrl+Alt+Del' });
   }
-  send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events, textFocus: msg.textFocus === true });
+  send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events, textFocus: msg.textFocus === true, ...order });
 }
 
 /** Control ends: the agent is told (when it still streams) and every panel watching learns it. */
-function endControl(rec, tellAgent) {
+function endControl(rec, tellAgent, order = {}) {
   const v = rec.video;
   if (!v.controller) return;
   v.controller = null;
-  if (tellAgent && rec.session && rec.knownCode) send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, end: true });
+  if (tellAgent && rec.session && rec.knownCode) send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, end: true, ...order });
+  controlRoute(rec);
   if (rec.session) log('control ended', label(rec.session));
   addEvent(rec, { kind: 'control', text: 'Released control of the mouse and keyboard' });
   videoState(rec);
@@ -1115,7 +1190,9 @@ wss.on('connection', (ws, req) => {
       if (rec) {
         addEvent(rec, { kind: 'agent', text: existing || resumed ? 'Reconnected' : knownPc ? `New session, connected from ${ip}` : `Connected from ${ip}` });
         adminChanged(rec);
-        rec.video.direct = rec.video.rtcPanel = null; // a new connection has no peer connection yet
+        // A new connection has no peer connections yet.
+        rec.video.routeKey = rec.video.controlDirect = null;
+        for (const a of rec.video.viewers) a.directOpen = false;
         // Someone was watching when it dropped: carry on.
         if (rec.video.viewers.size && rec.knownCode) startStream(rec);
       }
@@ -1810,9 +1887,10 @@ adminWss.on('connection', (a, req) => {
   a.signInExpires = signIn.expires;
   a.subscribed = null;
   a.watching = null;
+  a.vid = crypto.randomBytes(6).toString('base64url'); // its name to the agent, for the direct live view
   a.isAlive = true;
   a.on('pong', () => (a.isAlive = true));
-  a.send(JSON.stringify({ t: 'hello', version: VERSION, presets: VIDEO_PRESETS, customLimits: CUSTOM_LIMITS, iceServers: ICE_SERVERS, sessions: [...records.values()].map(summary) }));
+  a.send(JSON.stringify({ t: 'hello', version: VERSION, presets: VIDEO_PRESETS, customLimits: CUSTOM_LIMITS, ice: iceConfig(), sessions: [...records.values()].map(summary) }));
   a.on('message', (data, isBinary) => {
     if (isBinary) return;
     let msg;
@@ -1899,8 +1977,9 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
+startStun();
 server.listen(PORT, () => {
-  log(`shellbridge relay ${VERSION} listening on :${PORT}, downloads: ${[...DOWNLOAD_BY_URL.keys()].join(', ') || 'none'}, admin panel: ${ADMIN_TOKEN ? 'on' : 'off'}`);
+  log(`shellbridge relay ${VERSION} listening on :${PORT}, downloads: ${[...DOWNLOAD_BY_URL.keys()].join(', ') || 'none'}, admin panel: ${ADMIN_TOKEN ? 'on' : 'off'}, stun: ${STUN_PORT || 'off'}, turn: ${TURN_URLS.length && TURN_SECRET ? TURN_URLS.join(' ') : 'off'}`);
   downloads(); // logs a warning now if a download does not match this version
 });
 

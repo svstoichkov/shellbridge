@@ -366,9 +366,13 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     CancellationTokenSource? streamCts;
     LiveStream? liveStream;
     StreamSettings streamSettings = new(0, 1280, 20, 1_500_000, false, 1_500_000);
-    // The direct live view (prototype): a WebRTC connection with the watching panel; frames go there while the relay says so.
-    DirectLink? direct;
-    volatile bool directRoute, lastDirect;
+    // The direct live view (prototype): WebRTC connections with the watching panels (DirectViewers); the frame just sent
+    // went to the relay (lastRelay) and over these channels (lastDirect); the relay's Auto estimate for its own viewers.
+    DirectViewers? direct;
+    readonly List<DirectLink> lastDirect = [];
+    bool lastRelay;
+    volatile int relayEstimate;
+    long relayWaitSum, relayWaitCount; // ms the relay took to take frames, for the direct panels' stats
     // Live control from the admin panel: positions arrive as fractions of the live view's frame, this region.
     volatile ScreenRegion? streamRegion;
     volatile bool controlling;
@@ -703,17 +707,26 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
                     liveStream?.Refresh(); // a viewer joined or fell behind: the next frame gives the whole picture
                     break;
                 case "stream_rate":
-                    if (!directRoute) liveStream?.SetRate(Math.Clamp(Int(m, "bitrate") ?? 0, 0, 20_000_000)); // Auto: what the viewers can take
+                    relayEstimate = Math.Clamp(Int(m, "bitrate") ?? 0, 0, 20_000_000); // Auto: what the relay's viewers can take
+                    UpdateEstimate();
                     break;
                 case "rtc":
-                    Direct(m);
+                    try
+                    {
+                        Direct.Signal(m);
+                    }
+                    catch (Exception e)
+                    {
+                        Trace.WriteLine("direct live view: " + Describe(e));
+                    }
                     break;
-                case "stream_direct":
-                    var on = m.TryGetProperty("on", out var onEl) && onEl.ValueKind == JsonValueKind.True;
-                    directRoute = on;
-                    if (on) liveStream?.SetRate(0); // the relay's estimate is for its viewers: the direct path is measured here
-                    liveStream?.Refresh(); // the next frame, on the new path, gives the whole picture
-                    Trace.WriteLine(on ? "live view: direct" : "live view: through the relay");
+                case "stream_route":
+                    Direct.SetRoute(m.TryGetProperty("direct", out var routed) && routed.ValueKind == JsonValueKind.Array
+                        ? [.. routed.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null).OfType<string>().Take(16)]
+                        : [], !(m.TryGetProperty("relay", out var toRelay) && toRelay.ValueKind == JsonValueKind.False));
+                    break;
+                case "control_direct":
+                    Direct.SetControlViewer(m.TryGetProperty("viewer", out var cv) && cv.ValueKind == JsonValueKind.String ? cv.GetString() : null);
                     break;
                 case "stream_stop":
                     StopStream("Your helper stopped watching your screen");
@@ -1007,6 +1020,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         lock (streamGate)
         {
             streamSettings = settings;
+            Direct.Reset(settings);
             if (streamCts is not null) return; // the loop picks up the new settings
             streamCts = new CancellationTokenSource();
             var token = streamCts.Token;
@@ -1043,82 +1057,56 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
     void SendFrame(byte[] message)
     {
         while (frameAck.Wait(0)) { } // a late ack from before
-        var d = direct;
-        lastDirect = directRoute && d is not null && d.Send(message); // otherwise (not open, or failed) through the relay
-        if (!lastDirect) SendBinary(message).GetAwaiter().GetResult();
+        lastRelay = Direct.Send(message, lastDirect); // over the routed channels that can take it now
+        if (lastRelay) SendBinary(message).GetAwaiter().GetResult();
     }
 
+    /// <summary>The relay's acknowledgement (when the frame went there), then the direct panels' receipts (at most a second).</summary>
     bool WaitForAck(CancellationToken token)
     {
-        if (lastDirect && direct is { } d) return d.WaitDrained(token);
-        try
+        var ok = true;
+        if (lastRelay)
         {
-            return frameAck.Wait(TimeSpan.FromSeconds(10), token);
+            var started = Environment.TickCount64;
+            try
+            {
+                ok = frameAck.Wait(TimeSpan.FromSeconds(10), token);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            Interlocked.Add(ref relayWaitSum, Environment.TickCount64 - started);
+            Interlocked.Increment(ref relayWaitCount);
         }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
+        DirectViewers.WaitSent(lastDirect, token);
+        return ok;
     }
 
-    /// <summary>
-    /// The relay passes on the panel's WebRTC offer (with the STUN servers), its candidates, or that it left (close).
-    /// The answer and this side's candidates go back the same way.
-    /// </summary>
-    void Direct(JsonElement m)
-    {
-        try
+    DirectViewers Direct => direct ??= new DirectViewers(relay.Host,
+        (viewer, write) => _ = TrySend(w =>
         {
-            if (m.TryGetProperty("close", out var close) && close.ValueKind == JsonValueKind.True)
-            {
-                CloseDirect();
-            }
-            else if (m.TryGetProperty("desc", out var desc) && desc.ValueKind == JsonValueKind.Object
-                && desc.TryGetProperty("type", out var type) && type.GetString() == "offer"
-                && desc.TryGetProperty("sdp", out var sdp) && sdp.GetString() is { } offer)
-            {
-                CloseDirect();
-                var servers = m.TryGetProperty("iceServers", out var ice) && ice.ValueKind == JsonValueKind.Array
-                    ? ice.EnumerateArray().Select(e => e.ValueKind == JsonValueKind.String ? e.GetString() : null)
-                        .OfType<string>().Where(u => u.StartsWith("stun:", StringComparison.Ordinal)).Take(4).ToList()
-                    : [];
-                direct = DirectLink.Create(offer, servers,
-                    (answer, kind) => _ = TrySend(w =>
-                    {
-                        w.WriteString("t", "rtc");
-                        w.WriteStartObject("desc");
-                        w.WriteString("type", kind);
-                        w.WriteString("sdp", answer);
-                        w.WriteEndObject();
-                    }),
-                    (cand, mid) => _ = TrySend(w =>
-                    {
-                        w.WriteString("t", "rtc");
-                        w.WriteStartObject("candidate");
-                        w.WriteString("candidate", cand);
-                        w.WriteString("mid", mid);
-                        w.WriteEndObject();
-                    }),
-                    () => liveStream?.Refresh()); // the frames are back on the relay: a whole picture there
-            }
-            else if (m.TryGetProperty("candidate", out var cand) && cand.ValueKind == JsonValueKind.Object
-                && cand.TryGetProperty("candidate", out var c) && c.GetString() is { Length: > 0 } candidate)
-            {
-                direct?.AddCandidate(candidate, cand.TryGetProperty("mid", out var mid) ? mid.GetString() ?? "" : "");
-            }
-        }
-        catch (Exception e)
+            w.WriteString("t", "rtc");
+            w.WriteString("viewer", viewer);
+            write(w);
+        }),
+        () => liveStream?.Refresh(),
+        m => controlQueue.Add(m),
+        UpdateEstimate,
+        () =>
         {
-            Trace.WriteLine("direct live view: " + Describe(e));
-        }
-    }
+            var n = Interlocked.Exchange(ref relayWaitCount, 0);
+            var sum = Interlocked.Exchange(ref relayWaitSum, 0);
+            return n > 0 ? (double)sum / n : 0;
+        });
 
-    void CloseDirect()
+    /// <summary>Auto: the lower of the relay's estimate for its viewers (while frames go there) and the direct viewers'.</summary>
+    void UpdateEstimate()
     {
-        directRoute = false;
         var d = direct;
-        direct = null;
-        d?.Dispose();
+        var fromRelay = d is null || d.Relay ? relayEstimate : 0;
+        var fromDirect = d?.Estimate ?? 0;
+        liveStream?.SetRate(fromRelay > 0 && fromDirect > 0 ? Math.Min(fromRelay, fromDirect) : Math.Max(fromRelay, fromDirect));
     }
 
     void ReportTextFocus(bool editable) => TrySend(m =>
@@ -1144,7 +1132,7 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
             streamCts = null;
             liveStream = null;
         }
-        CloseDirect();
+        direct?.CloseAll();
         if (c is null) return;
         c.Cancel();
         streamRegion = null; // no live view, no control
@@ -1159,18 +1147,68 @@ sealed class Agent(Uri relay, string agentKey, Shells shells, SystemInfo info, T
         }
     }
 
+    /// <summary>
+    /// Runs control batches in the panel's order. They come through the relay and, while the panel controls over its
+    /// direct channel, over that, which can overtake the relay; each carries the panel's control session (epoch) and a
+    /// number. One that comes early waits for those before it, at most 200 ms (then the missing ones are given up on).
+    /// Messages without them (the relay ending control, Ctrl+Alt+Del) run at once.
+    /// </summary>
     void RunControl()
     {
-        foreach (var m in controlQueue.GetConsumingEnumerable())
+        var held = new SortedDictionary<long, JsonElement>();
+        long epoch = long.MinValue, next = 0, heldSince = 0;
+        while (true)
         {
-            try
+            var wait = held.Count == 0 ? Timeout.Infinite : (int)Math.Max(0, 200 - (Environment.TickCount64 - heldSince));
+            var gaveUp = false;
+            if (controlQueue.TryTake(out var m, wait))
             {
-                Control(m);
+                if (ControlOrder(m) is not { } order)
+                {
+                    RunControlBatch(m);
+                    continue;
+                }
+                if (order.Epoch != epoch)
+                {
+                    (epoch, next) = (order.Epoch, order.Seq); // a new control session
+                    held.Clear();
+                }
+                if (order.Seq < next) continue; // given up on already
+                held[order.Seq] = m;
             }
-            catch (Exception e)
+            else if (controlQueue.IsCompleted)
             {
-                if (!ended) Ui.Activity("Your helper's input failed: " + Describe(e), "error");
+                return;
             }
+            else if (held.Count > 0)
+            {
+                next = held.Keys.First(); // waited long enough for the missing ones
+                gaveUp = true;
+            }
+            while (held.Remove(next, out var ready))
+            {
+                RunControlBatch(ready);
+                next++;
+            }
+            if (held.Count == 0) heldSince = 0;
+            else if (heldSince == 0 || gaveUp) heldSince = Environment.TickCount64;
+        }
+    }
+
+    static (long Epoch, long Seq)? ControlOrder(JsonElement m) =>
+        m.TryGetProperty("epoch", out var e) && e.ValueKind == JsonValueKind.Number && e.TryGetInt64(out var epoch)
+        && m.TryGetProperty("seq", out var s) && s.ValueKind == JsonValueKind.Number && s.TryGetInt64(out var seq) && seq >= 0
+            ? (epoch, seq) : null;
+
+    void RunControlBatch(JsonElement m)
+    {
+        try
+        {
+            Control(m);
+        }
+        catch (Exception e)
+        {
+            if (!ended) Ui.Activity("Your helper's input failed: " + Describe(e), "error");
         }
     }
 

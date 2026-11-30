@@ -390,7 +390,7 @@ function onMessage(msg) {
       break;
     case 'hello':
       $('version').textContent = `shellbridge ${msg.version}`;
-      state.iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
+      state.ice = msg.ice && typeof msg.ice === 'object' ? msg.ice : {};
       state.sessions = new Map(msg.sessions.map((s) => [s.key, s]));
       if (state.selected && !state.sessions.has(state.selected) && state.selectedPc) {
         // The relay restarted: the same PC under its new key, and its live view again if it was on.
@@ -799,6 +799,8 @@ function startWatching(code) {
 
 function stopWatching() {
   closeDirect();
+  direct.failures = 0;
+  direct.retryAt = 0;
   setControl(false, true);
   if (state.watching) send({ t: 'unwatch' });
   state.watching = null;
@@ -897,7 +899,8 @@ function onFrame(buf, viaDirect = false) {
   bytes += buf.byteLength - 8;
   const flags = dv.getUint8(9);
   const kbps = dv.getUint16(14, true);
-  carries = `${(kbps / 1000).toFixed(1)} Mbit/s${state.video.preset === 'auto' ? ' auto' : ''} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'} · ${viaDirect ? 'direct' : 'through the relay'}`;
+  const path = viaDirect ? `direct${direct.via ? ` via ${direct.via}` : ''}${direct.stats ? ` · ${direct.stats.delay} ms` : ''}` : 'through the relay';
+  carries = `${(kbps / 1000).toFixed(1)} Mbit/s${state.video.preset === 'auto' ? ' auto' : ''} · ${flags & 2 ? 'Desktop Duplication' : 'GDI'} · ${path}`;
   if (dv.getUint8(8) === 2) pushVideo(buf, flags);
 }
 
@@ -980,44 +983,103 @@ setInterval(() => {
 
 // ---------------------------------------------------------------- direct live view (prototype)
 
-// Once the live view is on, the panel offers the PC a WebRTC connection, through the relay, which also passes the PC's
-// answer and both sides' candidates. When the data channel opens, the relay asks the agent to send the frames there
-// (only while this panel is the only viewer). They come as the agent's messages, in pieces of at most the channel's
-// message size, each with a first byte that is 1 on a frame's last piece. A connection that fails or closes leaves
-// the frames on the relay; it is tried again with the next stream (new settings, or the PC reconnecting).
-const direct = { pc: null, dc: null, key: null, stream: 0, parts: [], pending: [] };
+// Once the live view is on, the panel offers the PC a WebRTC connection through the relay, with the STUN and TURN
+// servers the relay gives (its own STUN at the host this page came from), and the relay passes the PC's answer and
+// both sides' candidates. When the data channel opens the relay learns it (`direct`), and the agent sends this
+// panel's frames there: as its messages, in pieces of at most the channel's message size, each with a first byte that
+// is 1 on a frame's last piece. Each frame is acknowledged on the channel (`got`), which gives the agent this path's
+// delay (it sends `stats` back, shown in the stats line). While this panel controls the PC, its mouse and keyboard go
+// over the channel once the agent says so (control_direct). An attempt not open within ATTEMPT_MS is given up and
+// tried again after 15 s, doubling up to 5 minutes; a channel that closes is tried again after 3 s. Frames stay on the
+// relay meanwhile.
+const ATTEMPT_MS = 10_000;
+const direct = { pc: null, dc: null, key: null, parts: [], pending: [], open: false, control: false, stats: null, via: '', failures: 0, retryAt: 0, timer: null };
+
+function iceServers() {
+  const ice = state.ice || {};
+  const servers = [];
+  if (ice.stunPort) servers.push({ urls: `stun:${location.hostname}:${ice.stunPort}` });
+  for (const urls of ice.stun || []) servers.push({ urls });
+  if (ice.turn) servers.push({ urls: ice.turn.urls, username: ice.turn.username, credential: ice.turn.credential });
+  return servers;
+}
 
 function startDirect() {
   const key = state.watching;
-  if (!window.RTCPeerConnection || direct.pc || !key || direct.stream === state.video.stream) return;
-  const pc = new RTCPeerConnection({ iceServers: (state.iceServers || []).map((urls) => ({ urls })) });
+  if (!window.RTCPeerConnection || direct.pc || !key || state.video.state !== 'on' || Date.now() < direct.retryAt) return;
+  const pc = new RTCPeerConnection({ iceServers: iceServers() });
   const dc = pc.createDataChannel('video', { ordered: true });
   dc.binaryType = 'arraybuffer';
-  Object.assign(direct, { pc, dc, key, stream: state.video.stream, parts: [], pending: [] });
+  Object.assign(direct, { pc, dc, key, parts: [], pending: [], open: false, control: false, stats: null, via: '' });
+  clearTimeout(direct.timer);
+  direct.timer = setTimeout(() => direct.pc === pc && !direct.open && failDirect(), ATTEMPT_MS);
   pc.onicecandidate = (e) => {
     if (e.candidate && e.candidate.candidate && direct.pc === pc) send({ t: 'rtc', key, candidate: { candidate: e.candidate.candidate, mid: e.candidate.sdpMid } });
   };
   pc.onconnectionstatechange = () => {
-    if (direct.pc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) closeDirect();
+    if (direct.pc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) failDirect();
   };
-  dc.onopen = () => direct.pc === pc && send({ t: 'direct', key, on: true });
-  dc.onclose = () => direct.pc === pc && closeDirect();
-  dc.onmessage = (e) => direct.pc === pc && onDirectPart(e.data);
+  dc.onopen = () => {
+    if (direct.pc !== pc) return;
+    direct.open = true;
+    direct.failures = 0;
+    clearTimeout(direct.timer);
+    send({ t: 'direct', key, on: true });
+    describePath(pc);
+  };
+  dc.onclose = () => direct.pc === pc && failDirect();
+  dc.onmessage = (e) => {
+    if (direct.pc !== pc) return;
+    if (typeof e.data === 'string') onDirectText(e.data);
+    else onDirectPart(e.data);
+  };
   pc.createOffer()
     .then((offer) => pc.setLocalDescription(offer))
     .then(() => direct.pc === pc && send({ t: 'rtc', key, desc: { type: 'offer', sdp: pc.localDescription.sdp } }))
-    .catch(() => closeDirect());
+    .catch(() => direct.pc === pc && failDirect());
+}
+
+/** The attempt failed, or the channel closed: frames stay on (or go back to) the relay, and it is tried again later. */
+function failDirect() {
+  const wasOpen = direct.open;
+  closeDirect();
+  if (wasOpen) {
+    direct.retryAt = Date.now() + 3000;
+  } else {
+    direct.failures++;
+    direct.retryAt = Date.now() + Math.min(300_000, 15_000 * 2 ** (direct.failures - 1));
+  }
+  direct.timer = setTimeout(startDirect, direct.retryAt - Date.now() + 50);
 }
 
 function closeDirect() {
   const pc = direct.pc;
+  clearTimeout(direct.timer);
   if (!pc) return;
-  if (direct.key === state.watching) send({ t: 'direct', key: direct.key, on: false });
-  Object.assign(direct, { pc: null, dc: null, key: null, parts: [], pending: [] });
+  if (direct.key === state.watching) {
+    send({ t: 'direct', key: direct.key, on: false });
+    send({ t: 'rtc', key: direct.key, close: true });
+  }
+  Object.assign(direct, { pc: null, dc: null, key: null, parts: [], pending: [], open: false, control: false, stats: null, via: '' });
   try {
     pc.close();
   } catch {
     // already closed
+  }
+}
+
+/** Whether the connection goes through a TURN server (a relay candidate on either side), for the stats line. */
+async function describePath(pc) {
+  try {
+    const stats = await pc.getStats();
+    const all = new Map();
+    stats.forEach((r) => all.set(r.id, r));
+    const transport = [...all.values()].find((r) => r.type === 'transport' && r.selectedCandidatePairId);
+    const pair = transport ? all.get(transport.selectedCandidatePairId) : [...all.values()].find((r) => r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded');
+    const relayed = pair && [all.get(pair.localCandidateId), all.get(pair.remoteCandidateId)].some((c) => c && c.candidateType === 'relay');
+    if (direct.pc === pc) direct.via = relayed ? 'TURN' : '';
+  } catch {
+    // no stats: the label stays plain
   }
 }
 
@@ -1030,7 +1092,7 @@ function onRtc(msg) {
       .then(() => {
         for (const c of direct.pending.splice(0)) pc.addIceCandidate(c).catch(() => {});
       })
-      .catch(() => closeDirect());
+      .catch(() => direct.pc === pc && failDirect());
   } else if (msg.candidate) {
     const c = { candidate: msg.candidate.candidate, sdpMid: msg.candidate.mid || '0' };
     if (pc.remoteDescription) pc.addIceCandidate(c).catch(() => {});
@@ -1038,7 +1100,19 @@ function onRtc(msg) {
   }
 }
 
-/** A piece of a frame from the data channel: once it has the last one, the frame goes where the relay's would. */
+/** From the agent over the channel: this path's delay (stats), or whether it takes this panel's control here. */
+function onDirectText(text) {
+  let msg;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (msg.t === 'stats') direct.stats = { ...msg, delay: Math.round(msg.delay), lag: Math.round(msg.lag) };
+  else if (msg.t === 'control_direct') direct.control = msg.on === true;
+}
+
+/** A piece of a frame: once it has the last one, the frame goes where the relay's would, and is acknowledged. */
 function onDirectPart(buf) {
   if (!(buf instanceof ArrayBuffer) || buf.byteLength < 2) return;
   const piece = new Uint8Array(buf);
@@ -1053,6 +1127,7 @@ function onDirectPart(buf) {
     at += p.length;
   }
   direct.parts = [];
+  if (direct.open) direct.dc.send('{"t":"got"}');
   onFrame(frame.buffer, true);
 }
 
@@ -1085,14 +1160,16 @@ function setControl(on, tell = true) {
   if (on === control.on) return;
   if (!on) {
     releaseHeld();
-    flushControl();
-    if (tell && state.watching) send({ t: 'control', key: state.watching, end: true });
+    flushControl(true); // through the relay, as the end: nothing held is left down on the PC
+    if (tell && state.watching) send({ t: 'control', key: state.watching, end: true, epoch: control.epoch, seq: control.seq++ });
     kb.editable = false;
     if (document.activeElement === kbd) kbd.blur();
   }
   control.on = on;
   control.queue = [];
   control.move = null;
+  control.epoch = Math.floor(Math.random() * 2 ** 31); // this control session, so the agent orders its batches
+  control.seq = 0;
   $('stage').classList.toggle('controlling', on);
   $('control').textContent = on ? 'Release control' : 'Take control';
   $('control').classList.toggle('primary', on);
@@ -1123,13 +1200,23 @@ function releaseHeld() {
 }
 
 /** Sends what is queued, at most every 16 ms; moves in between are merged into the last one. */
-function flushControl() {
+/**
+ * Sends what is queued: over the direct channel while the agent takes this panel's control there, else through the
+ * relay. Each batch carries this control session and a sequence number: the two paths can overtake each other, and
+ * the agent runs them in order.
+ */
+function flushControl(viaRelay = false) {
   if (control.move) {
     control.queue.push(control.move);
     control.move = null;
   }
   if (!control.queue.length || !state.watching) return;
-  send({ t: 'control', key: state.watching, events: control.queue.splice(0, 200), textFocus: touch });
+  const batch = { events: control.queue.splice(0, 200), textFocus: touch, epoch: control.epoch, seq: control.seq++ };
+  if (!viaRelay && direct.control && direct.open && direct.key === state.watching && !batch.events.some((e) => e.k === 'sas')) {
+    direct.dc.send(JSON.stringify({ t: 'control', ...batch }));
+  } else {
+    send({ t: 'control', key: state.watching, ...batch });
+  }
 }
 setInterval(() => control.on && flushControl(), 16);
 
