@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using static Shellbridge.Errors;
 
 namespace Shellbridge;
 
@@ -466,12 +467,6 @@ static class Updater
 
     static string Text(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
-
-    static string Describe(Exception e)
-    {
-        while (e.InnerException is not null) e = e.InnerException;
-        return e.Message;
-    }
 }
 
 /// <summary>An update that was found but must not or cannot be installed.</summary>

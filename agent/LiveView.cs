@@ -10,6 +10,9 @@ namespace Shellbridge;
 /// </summary>
 sealed record StreamSettings(int Monitor, int MaxWidth, int Fps, int Bitrate, bool Auto, int MaxBitrate);
 
+/// <summary>The screen area the live view shows, in physical virtual-desktop pixels.</summary>
+sealed record ScreenRegion(int X, int Y, int Width, int Height);
+
 /// <summary>
 /// The live view's frames, on a thread of their own. Captures a monitor with Desktop Duplication (GDI for all
 /// monitors at once, or when duplication is not available) and sends it as H.264 from <see cref="H264Encoder"/>,

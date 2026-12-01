@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shellbridge admin</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20x%3D%222.5%22%20y%3D%222.5%22%20width%3D%2259%22%20height%3D%2259%22%20rx%3D%2214%22%20fill%3D%22%232563EB%22%2F%3E%3Cpath%20d%3D%22M17.3%2019.2%2030.7%2032%2017.3%2044.8M35.8%2044.2h11.6%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E">
+<link rel="stylesheet" href="/admin/app/panel.css">
+</head>
+<body>
+
+<div id="login" hidden>
+  <form id="login-form" autocomplete="on">
+    <div class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#2563EB"/><path d="M17.3 19.2 30.7 32 17.3 44.8M35.8 44.2h11.6" fill="none" stroke="#fff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/></svg><div><strong>shellbridge</strong> <span>admin</span></div></div>
+    <input type="text" name="username" value="admin" autocomplete="username" hidden>
+    <label for="password">Admin password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+    <button class="btn primary" type="submit">Sign in</button>
+    <p class="error" id="login-error" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="top">
+    <div class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#2563EB"/><path d="M17.3 19.2 30.7 32 17.3 44.8M35.8 44.2h11.6" fill="none" stroke="#fff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/></svg><div><strong>shellbridge</strong> <span>admin</span></div></div>
+    <div class="grow"></div>
+    <span class="conn" id="conn"></span>
+    <button class="btn" id="logout" type="button">Sign out</button>
+  </header>
+  <div class="banner" id="banner" hidden></div>
+  <div class="layout">
+    <aside>
+      <h2>PCs</h2>
+      <ul id="list"></ul>
+      <p class="empty" id="list-empty">No PCs yet. A PC shows up here when someone presses Start session in shellbridge.exe.</p>
+      <p class="version" id="version"></p>
+    </aside>
+    <main>
+      <div id="placeholder">Select a PC to see its commands, output and screen activity as they happen.</div>
+      <section id="session" hidden>
+        <div class="head">
+          <div class="info">
+            <h1 id="s-title"><span class="dot" id="s-dot"></span><span id="s-host"></span><button class="btn small" id="rename" type="button" title="Give this PC a name of your own">Rename</button></h1>
+            <form class="renameform" id="rename-form" hidden>
+              <input type="text" id="rename-input" maxlength="64" aria-label="PC name" autocomplete="off">
+              <button class="btn primary" type="submit">Save</button>
+              <button class="btn" type="button" id="rename-cancel">Cancel</button>
+            </form>
+            <div class="meta" id="s-meta"></div>
+            <div class="meta" id="s-state"></div>
+            <div class="badges" id="s-badges"></div>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="watch" type="button">Live view</button>
+          </div>
+        </div>
+        <div id="video" hidden>
+          <div class="vbar">
+            <select id="preset" aria-label="Quality" title="Auto follows the connection: the bitrate and size go down when it is slow and up when there is room">
+              <option value="auto">Auto quality</option>
+              <option value="low">Low quality</option>
+              <option value="medium">Medium quality</option>
+              <option value="high">High quality</option>
+              <option value="custom">Custom</option>
+            </select>
+            <select id="monitor" aria-label="Screen" hidden></select>
+            <span class="stats" id="stats"></span>
+            <span class="grow"></span>
+            <button class="btn" id="control" type="button" disabled>Take control</button>
+            <button class="btn" id="keyboard" type="button" title="Opens your phone's keyboard to type on the PC. It is highlighted while a text field there has focus." hidden>Keyboard</button>
+            <button class="btn" id="sas" type="button" title="Sends Ctrl+Alt+Del: the sign-in screen, or the security options. Only on a PC with Start with Windows on." hidden disabled>Ctrl+Alt+Del</button>
+            <button class="btn" id="fullscreen" type="button">Full screen</button>
+            <button class="btn" id="stop" type="button">Stop</button>
+          </div>
+          <div class="custom" id="custom" hidden>
+            <label>Size <select id="c-size" title="The screen's own size, or smaller: the picture is scaled down, never up"></select></label>
+            <label>Frame rate <select id="c-fps"></select></label>
+            <label>Bitrate <select id="c-bitrate"></select></label>
+          </div>
+          <p class="vhint" id="control-hint" hidden>Your mouse and keyboard now go to this PC while the view has focus (click it). In full screen, keys like Windows, Alt+Tab and Esc do too (hold Esc to leave full screen). Ctrl+Alt+Del cannot be sent.</p>
+          <div class="stage" id="stage" tabindex="0">
+            <canvas id="canvas" width="16" height="9"></canvas>
+            <textarea class="kbd" id="kbd" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Typing for the PC"></textarea>
+            <div class="overlay" id="overlay" hidden>
+              <p id="overlay-text"></p>
+              <form class="codeform" id="code-form" hidden>
+                <p>Type the session code from this PC's shellbridge window to watch its screen. This browser remembers it for this PC, also when the relay restarts.</p>
+                <input id="code" type="text" inputmode="text" autocomplete="off" spellcheck="false" maxlength="7" placeholder="ABC-123" aria-label="Session code">
+                <button class="btn primary" type="submit">Watch</button>
+                <div class="error" id="code-error" role="alert"></div>
+              </form>
+            </div>
+          </div>
+        </div>
+        <div id="events" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="lightbox" hidden><img alt="Screenshot"></div>
+
+<script type="module" src="/admin/app/main.js"></script>
+</body>
+</html>

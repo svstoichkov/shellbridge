@@ -51,7 +51,7 @@ static partial class AlwaysOn
         {
             using var key = Registry.LocalMachine.OpenSubKey(KeyPath);
             var code = key?.GetValue("Code") as string;
-            Code = code is { Length: 6 } && code.All(c => Agent.CodeAlphabet.Contains(c)) ? code : null;
+            Code = code is { Length: 6 } && code.All(c => SessionCode.Alphabet.Contains(c)) ? code : null;
         }
         catch (Exception)
         {
@@ -131,7 +131,7 @@ static partial class AlwaysOn
         if (!RunningInstalled) Install(exe);
         else if (!File.Exists(InstalledExe)) Install(movedSelf ?? exe);
         RemoveTask();
-        var code = Agent.NewCode();
+        var code = SessionCode.New();
         using (var key = Registry.LocalMachine.CreateSubKey(KeyPath, true))
         {
             key.SetValue("Code", code);
