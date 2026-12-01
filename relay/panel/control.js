@@ -133,9 +133,12 @@ function sendHeldPaste() {
   heldPaste = null;
 }
 
-/** The browser's paste, while controlling: its text (if any) onto the PC's clipboard, then the paste key held back for it. */
-export function pasteToPc(text) {
-  if (text) push({ k: 'clip', v: text });
+/**
+ * The browser's paste, while controlling: its text (if any) onto the PC's clipboard, unless the PC copied again after
+ * its last copy this panel heard of (`seq`), then the paste key held back for it.
+ */
+export function pasteToPc(text, seq) {
+  if (text) push({ k: 'clip', v: text, seq: seq ?? undefined });
   sendHeldPaste();
 }
 

@@ -3,9 +3,10 @@ using System.Runtime.InteropServices;
 namespace Shellbridge;
 
 /// <summary>
-/// The PC's clipboard, text only, for live control. A paste in the admin panel puts the panel's text here before the
-/// keys that paste it (<see cref="Set"/>); while the helper controls, text copied here goes to their panel
-/// (<see cref="Watch"/>). The window owns what Set puts there, so that runs on the UI thread, which never moves to
+/// The PC's clipboard, text only, for live control. The last copy wins: a paste in the admin panel puts the panel's
+/// text here before the keys that paste it (<see cref="Set"/>), unless something was copied here since the panel last
+/// heard (<see cref="ChangedSince"/>), and while the helper controls, every copy here goes to their panel
+/// (<see cref="Watch"/>), with its text if it is text. The window owns what Set puts there, so that runs on the UI thread, which never moves to
 /// another desktop as the capture and input threads of the service's helper do; the clipboard belongs to the window
 /// station, which the sign-in, lock and UAC screens share. Copies are noticed by the clipboard's sequence number,
 /// looked at a few times a second while someone controls: no window message, which UIPI could hold back from the
@@ -21,6 +22,7 @@ static partial class Clipboard
     static readonly Lock gate = new();
     static CancellationTokenSource? watching;
     static volatile uint ownChange; // the sequence number after our own Set: that change is not sent back
+    static volatile uint watchedFrom; // the sequence number when watching began: the panel has heard of nothing after it yet
 
     /// <summary>Puts text on the clipboard, on the UI thread; waits for it at most 2 s. False if the clipboard stayed busy.</summary>
     public static bool Set(string text)
@@ -36,24 +38,35 @@ static partial class Clipboard
     }
 
     /// <summary>
-    /// From now on, text copied on this PC goes to <paramref name="copied"/> (on a pool thread); null stops it. What is
-    /// on the clipboard already stays here.
+    /// From now on, every copy on this PC goes to <paramref name="copied"/> (on a pool thread): the clipboard's sequence
+    /// number, and its text, or null when it holds no text (files, a picture); null stops it. What is on the clipboard
+    /// already stays here.
     /// </summary>
-    public static void Watch(Action<string>? copied)
+    public static void Watch(Action<uint, string?>? copied)
     {
         lock (gate)
         {
             watching?.Cancel();
             watching = null;
             if (copied is null) return;
+            watchedFrom = GetClipboardSequenceNumber();
             watching = new CancellationTokenSource();
-            _ = PollAsync(copied, watching.Token);
+            _ = PollAsync(copied, watchedFrom, watching.Token);
         }
     }
 
-    static async Task PollAsync(Action<string> copied, CancellationToken token)
+    /// <summary>
+    /// Whether something was copied on this PC after <paramref name="known"/>, the last copy the panel heard of (null:
+    /// none since watching began). The helper's own paste does not count.
+    /// </summary>
+    public static bool ChangedSince(uint? known)
     {
-        var seen = GetClipboardSequenceNumber();
+        var now = GetClipboardSequenceNumber();
+        return now != (known ?? watchedFrom) && now != ownChange;
+    }
+
+    static async Task PollAsync(Action<uint, string?> copied, uint seen, CancellationToken token)
+    {
         while (true)
         {
             try
@@ -69,7 +82,7 @@ static partial class Clipboard
             seen = now;
             if (now == ownChange) continue; // the helper's own paste
             var text = Read();
-            if (!string.IsNullOrEmpty(text) && !token.IsCancellationRequested) copied(text);
+            if (!token.IsCancellationRequested) copied(now, string.IsNullOrEmpty(text) ? null : text);
         }
     }
 

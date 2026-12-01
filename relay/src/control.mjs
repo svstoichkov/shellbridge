@@ -24,7 +24,7 @@ function cleanControl(list) {
     else if (e.k === 'key' && Number.isInteger(e.s) && e.s > 0 && e.s < 0x80) out.push({ k: 'key', s: e.s, e: e.e === true, up: e.up === true });
     else if (e.k === 'text' && typeof e.v === 'string' && e.v) out.push({ k: 'text', v: e.v.slice(0, MAX_CONTROL_TEXT) }); // typed on a phone
     else if (e.k === 'sas') out.push({ k: 'sas' }); // Ctrl+Alt+Del, sent by the service of a Start with Windows PC
-    else if (e.k === 'clip' && typeof e.v === 'string' && e.v && e.v.length <= MAX_CLIPBOARD_TEXT) out.push({ k: 'clip', v: e.v }); // a paste
+    else if (e.k === 'clip' && typeof e.v === 'string' && e.v && e.v.length <= MAX_CLIPBOARD_TEXT) out.push({ k: 'clip', v: e.v, seq: n(e.seq, 0, 0xffffffff) ?? undefined }); // a paste
   }
   return out;
 }
@@ -61,12 +61,16 @@ export function control(a, msg) {
   send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events, textFocus: msg.textFocus === true });
 }
 
-/** The agent's `clipboard`: text copied on the PC while a panel controls it, for that panel only (its size logged, never the text). */
+/**
+ * The agent's `clipboard`: something was copied on the PC while a panel controls it (its clipboard's sequence number,
+ * and its text if it is text), for that panel only. A text's size is logged, never the text.
+ */
 export function clipboardFromPc(rec, msg) {
   const a = rec?.video?.controller;
-  if (!a || a.readyState !== a.OPEN || !rec.session || typeof msg.text !== 'string' || !msg.text || msg.text.length > MAX_CLIPBOARD_TEXT) return;
-  log('clipboard from the PC', label(rec.session), `${msg.text.length} chars`);
-  a.send(JSON.stringify({ t: 'clipboard', key: rec.key, text: msg.text }));
+  if (!a || a.readyState !== a.OPEN || !rec.session || !Number.isInteger(msg.seq) || msg.seq < 0 || msg.seq > 0xffffffff) return;
+  const text = typeof msg.text === 'string' && msg.text && msg.text.length <= MAX_CLIPBOARD_TEXT ? msg.text : undefined;
+  if (text) log('clipboard from the PC', label(rec.session), `${text.length} chars`);
+  a.send(JSON.stringify({ t: 'clipboard', key: rec.key, seq: msg.seq, text }));
 }
 
 /** The agent's `text_focus`: whether a text field has focus on the PC, for the phone that controls it. */

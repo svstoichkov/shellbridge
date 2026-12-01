@@ -10,8 +10,9 @@ namespace Shellbridge;
 /// thread of its own (or changes its settings), each frame going out once the relay acknowledged the one before
 /// (frame_ack); stream_rate, stream_refresh and stream_stop steer it. control batches are applied in order on a
 /// thread of their own, only while the live view runs, since their positions are fractions of its frame. While the
-/// helper controls, the clipboard's text goes both ways: their paste lands on it before the keys that paste it, and
-/// text copied here goes to them (clipboard).
+/// helper controls, the clipboard's text goes both ways, the last copy winning: their paste lands on it before the keys
+/// that paste it, unless something was copied here since they last heard, and every copy here goes to them (clipboard),
+/// with its text if it is text.
 /// </summary>
 sealed class LiveViewRequests(RelayConnection relay, SessionState state)
 {
@@ -281,7 +282,7 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
                     break;
                 case "clip" when e.TryGetProperty("v", out var clip) && clip.ValueKind == JsonValueKind.String:
                     Flush(); // what came before goes first
-                    Paste(clip.GetString()!); // then the keys that paste it
+                    Paste(clip.GetString()!, e.TryGetProperty("seq", out var seq) && seq.TryGetUInt32(out var known) ? known : null); // then the keys that paste it
                     break;
                 case "sas":
                     sas = true;
@@ -302,29 +303,36 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
         }
     }
 
-    /// <summary>The helper's paste: their clipboard's text onto this PC's, before the keys that paste it.</summary>
-    static void Paste(string text)
+    /// <summary>
+    /// The helper's paste: their clipboard's text onto this PC's, before the keys that paste it; unless something was
+    /// copied here after the last copy they heard of (<paramref name="known"/>), which is then what the keys paste.
+    /// </summary>
+    static void Paste(string text, uint? known)
     {
-        if (text.Length is 0 or > Clipboard.MaxText) return;
+        if (text.Length is 0 or > Clipboard.MaxText || Clipboard.ChangedSince(known)) return;
         if (Clipboard.Set(text)) Ui.Activity($"Your helper pasted text from their clipboard ({text.Length:N0} characters)", "");
         else Ui.Activity("Your helper's paste did not reach the clipboard: another program kept it busy", "error");
     }
 
-    /// <summary>Text copied on this PC while the helper controls goes to them, for their own clipboard.</summary>
-    void SendCopied(string text)
+    /// <summary>
+    /// A copy on this PC while the helper controls: they hear of every one (so their next paste leaves it be), and get
+    /// its text, if it is text, for their own clipboard.
+    /// </summary>
+    void SendCopied(uint seq, string? text)
     {
         if (!controlling || state.Ended) return;
-        if (text.Length > Clipboard.MaxText)
+        if (text is { Length: > Clipboard.MaxText })
         {
             Ui.Activity($"Text copied here was not sent to your helper: too long ({text.Length:N0} characters)", "skipped");
-            return;
+            text = null;
         }
         relay.TrySend(m =>
         {
             m.WriteString("t", "clipboard");
-            m.WriteString("text", text);
+            m.WriteNumber("seq", seq);
+            if (text is not null) m.WriteString("text", text);
         }).GetAwaiter().GetResult();
-        Ui.Activity($"Text copied here went to your helper ({text.Length:N0} characters)", "");
+        if (text is not null) Ui.Activity($"Text copied here went to your helper ({text.Length:N0} characters)", "");
     }
 
     static double? Fraction(JsonElement m, string name) =>
