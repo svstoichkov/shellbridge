@@ -90,6 +90,13 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .stage { position: relative; background: #000; border-radius: 8px; overflow: hidden; display: grid; place-items: center; grid-template: minmax(0, 1fr) / minmax(0, 1fr); min-height: 160px; height: 52vh; }
 .stage canvas { max-width: 100%; max-height: 100%; display: block; }
 .stage:fullscreen { height: 100%; border-radius: 0; }
+/* Actual size (actual-size.js): one pixel of the PC's screen on one pixel of this screen (--picw and --pich are the
+   picture's size in CSS pixels). The view is as tall as the picture, at least as tall as usual, and gives way to the room
+   left in the window (#video becomes a column the view shrinks in); it scrolls when the picture is bigger than it. */
+#video:has(.stage.actual) { display: flex; flex-direction: column; min-height: 0; }
+.stage.actual { height: max(52vh, var(--pich)); overflow: auto; place-items: safe center; }
+.stage.actual canvas { width: var(--picw); height: var(--pich); max-width: none; max-height: none; image-rendering: pixelated; }
+.stage.actual:fullscreen { height: 100%; }
 .stage:focus { outline: none; }
 .stage.controlling { outline: 2px solid var(--accent); outline-offset: 2px; }
 .stage.controlling canvas { cursor: default; touch-action: none; }
@@ -143,6 +150,7 @@ pre.err { border-left: 3px solid var(--bad); }
   .stage:has(#code-form:not([hidden])) { min-height: 280px; }
   .stage.controlling { outline-offset: -2px; }
   .stage:fullscreen { max-height: none; margin: 0; }
+  #actual { display: none; }
   /* While the phone's keyboard is open: the live view at the top of the page, above the keyboard (see fitTyping). */
   body.typing .top, body.typing .banner, body.typing aside, body.typing .head, body.typing #control-hint, body.typing #custom,
   body.typing #preset, body.typing #monitor, body.typing #stats, body.typing #fullscreen { display: none; }

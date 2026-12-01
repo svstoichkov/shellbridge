@@ -1,6 +1,7 @@
 import { $ } from './dom.js';
 import { state } from './state.js';
 import { send } from './connection.js';
+import { fitPicture } from './actual-size.js';
 
 // The live view's picture: frames from the relay, their receipts, the H.264 decoder, the canvas and the stats line.
 const canvas = $('canvas');
@@ -95,6 +96,7 @@ function drawVideoFrame(frame) {
     canvas.width = frame.displayWidth;
     canvas.height = frame.displayHeight;
     $('stage').style.setProperty('--arh', String(frame.displayHeight / frame.displayWidth)); // its height on a phone
+    fitPicture();
   }
   ctx.drawImage(frame, 0, 0);
   frame.close();

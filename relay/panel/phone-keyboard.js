@@ -1,4 +1,4 @@
-import { $ } from './dom.js';
+import { $, phoneLayout as phone } from './dom.js';
 import { state } from './state.js';
 import { control, push, touch } from './control.js';
 
@@ -80,7 +80,6 @@ kbd.addEventListener('keyup', (ev) => typesText(ev) && ev.stopPropagation());
 // above it hidden (body.typing), sized to fit above the keyboard: left alone, the keyboard opens over it. Android's
 // Back hides the keyboard without taking focus from the box, so once the view grows back the box lets go too. When
 // it does, the page goes back to where it was scrolled before the keyboard opened, with the live view where it was.
-const phone = matchMedia('(max-width: 820px), (pointer: coarse) and (max-height: 500px)');
 const vv = window.visualViewport;
 const typing = { tallest: 0, open: false, scroll: 0 };
 
