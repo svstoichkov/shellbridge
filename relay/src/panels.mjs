@@ -2,8 +2,9 @@
 // closing them. What a panel says is handled in panel-socket.mjs; the records and the live view reach the panels
 // through here.
 import { WebSocketServer } from 'ws';
+import { MAX_PANEL_MESSAGE } from './config.mjs';
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PANEL_MESSAGE });
 
 /** Every connected panel's socket. */
 export function panels() {

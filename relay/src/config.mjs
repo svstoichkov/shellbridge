@@ -50,6 +50,8 @@ export const MAX_EVENT_TEXT = 256 * 1024; // characters kept of a command or its
 export const MAX_SESSION_TEXT = 8 * 1024 * 1024; // characters of commands and output kept per session
 export const MAX_IMAGES = 20; // screenshots kept per session
 export const MAX_IMAGE_BYTES = 150 * 1024 * 1024; // screenshots kept across all sessions
+export const MAX_CLIPBOARD_TEXT = 1_000_000; // characters of clipboard text either way, while a panel controls a PC
+export const MAX_PANEL_MESSAGE = 8 * 1024 * 1024; // a panel's message: a paste of MAX_CLIPBOARD_TEXT characters, as JSON
 export const MAX_VIEWER_BUFFER = 2 * 1024 * 1024; // a viewer this far behind skips live view frames
 export const MAX_VIEWER_LAG_MS = 1500; // or one whose oldest unreceived frame is this much past its round trip
 // The live view's H.264: width, frames a second and bitrate. Auto (the default) starts at `bitrate` and follows the

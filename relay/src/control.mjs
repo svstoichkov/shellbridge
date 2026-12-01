@@ -1,7 +1,8 @@
 // Live control from the admin panel: the mouse and keyboard events of the panel that watches a session, checked and
-// forwarded to its agent with the code it accepted, and the agent's word on whether a text field has focus, for a
-// phone's keyboard. Who has control, and when it ends, is part of the live view (live-view.mjs).
+// forwarded to its agent with the code it accepted, the agent's word on whether a text field has focus, for a phone's
+// keyboard, and clipboard text both ways. Who has control, and when it ends, is part of the live view (live-view.mjs).
 import crypto from 'node:crypto';
+import { MAX_CLIPBOARD_TEXT } from './config.mjs';
 import { log, send } from './util.mjs';
 import { label } from './sessions.mjs';
 import { findRecord, addEvent } from './records.mjs';
@@ -23,6 +24,7 @@ function cleanControl(list) {
     else if (e.k === 'key' && Number.isInteger(e.s) && e.s > 0 && e.s < 0x80) out.push({ k: 'key', s: e.s, e: e.e === true, up: e.up === true });
     else if (e.k === 'text' && typeof e.v === 'string' && e.v) out.push({ k: 'text', v: e.v.slice(0, MAX_CONTROL_TEXT) }); // typed on a phone
     else if (e.k === 'sas') out.push({ k: 'sas' }); // Ctrl+Alt+Del, sent by the service of a Start with Windows PC
+    else if (e.k === 'clip' && typeof e.v === 'string' && e.v && e.v.length <= MAX_CLIPBOARD_TEXT) out.push({ k: 'clip', v: e.v }); // a paste
   }
   return out;
 }
@@ -53,7 +55,18 @@ export function control(a, msg) {
     log('ctrl+alt+del', label(rec.session), a.ip);
     addEvent(rec, { kind: 'control', text: 'Sent Ctrl+Alt+Del' });
   }
+  // A paste: the panel's clipboard text, which the agent puts on the PC's clipboard before the keys after it. Its size
+  // is logged, never the text.
+  for (const e of events) if (e.k === 'clip') log('clipboard to the PC', label(rec.session), `${e.v.length} chars`, a.ip);
   send(rec.session.ws, { t: 'control', id: crypto.randomUUID(), code: rec.knownCode, events, textFocus: msg.textFocus === true });
+}
+
+/** The agent's `clipboard`: text copied on the PC while a panel controls it, for that panel only (its size logged, never the text). */
+export function clipboardFromPc(rec, msg) {
+  const a = rec?.video?.controller;
+  if (!a || a.readyState !== a.OPEN || !rec.session || typeof msg.text !== 'string' || !msg.text || msg.text.length > MAX_CLIPBOARD_TEXT) return;
+  log('clipboard from the PC', label(rec.session), `${msg.text.length} chars`);
+  a.send(JSON.stringify({ t: 'clipboard', key: rec.key, text: msg.text }));
 }
 
 /** The agent's `text_focus`: whether a text field has focus on the PC, for the phone that controls it. */

@@ -19,7 +19,7 @@ import { log, field, send, sameSecret, clientIp, refuseUpgrade } from './util.mj
 import { getSession, addSession, deleteSession, sessionCount, sessionsFrom, failPending, label, onReply } from './sessions.mjs';
 import { attachRecord, recordConnected, recordGone } from './session-records.mjs';
 import { onFrame, streamStatus } from './live-view.mjs';
-import { textFocus } from './control.mjs';
+import { textFocus, clipboardFromPc } from './control.mjs';
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 const socketsByIp = new Map(); // ip -> open agent sockets
@@ -173,6 +173,11 @@ wss.on('connection', (ws, req) => {
     if (msg.t === 'text_focus') {
       // Whether a text field has focus on the PC, for the phone that controls it.
       textFocus(s.rec, msg);
+      return;
+    }
+    if (msg.t === 'clipboard') {
+      // Text copied on the PC while a panel controls it.
+      clipboardFromPc(s.rec, msg);
       return;
     }
     onReply(s, msg);

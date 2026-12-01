@@ -113,6 +113,9 @@ static unsafe class MainWindow
     static int rows;
     static bool active;
 
+    /// <summary>The window, which owns the text the helper pastes onto the clipboard (<see cref="Clipboard"/>).</summary>
+    public static IntPtr Handle => hwnd;
+
     /// <param name="startHidden">Started with Windows: only the notification area icon shows.</param>
     public static void Create(SystemInfo systemInfo, bool trayMode = false, bool startHidden = false)
     {

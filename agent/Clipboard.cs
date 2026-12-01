@@ -1,0 +1,182 @@
+using System.Runtime.InteropServices;
+
+namespace Shellbridge;
+
+/// <summary>
+/// The PC's clipboard, text only, for live control. A paste in the admin panel puts the panel's text here before the
+/// keys that paste it (<see cref="Set"/>); while the helper controls, text copied here goes to their panel
+/// (<see cref="Watch"/>). The window owns what Set puts there, so that runs on the UI thread, which never moves to
+/// another desktop as the capture and input threads of the service's helper do; the clipboard belongs to the window
+/// station, which the sign-in, lock and UAC screens share. Copies are noticed by the clipboard's sequence number,
+/// looked at a few times a second while someone controls: no window message, which UIPI could hold back from the
+/// service's helper.
+/// </summary>
+static partial class Clipboard
+{
+    /// <summary>The most text that goes either way, in characters.</summary>
+    public const int MaxText = 1_000_000;
+    const uint CF_UNICODETEXT = 13;
+    const uint GMEM_MOVEABLE = 0x0002;
+
+    static readonly Lock gate = new();
+    static CancellationTokenSource? watching;
+    static volatile uint ownChange; // the sequence number after our own Set: that change is not sent back
+
+    /// <summary>Puts text on the clipboard, on the UI thread; waits for it at most 2 s. False if the clipboard stayed busy.</summary>
+    public static bool Set(string text)
+    {
+        var ok = false;
+        var done = new ManualResetEventSlim(); // not disposed: after a timeout the UI thread may still set it
+        MainWindow.Post(() =>
+        {
+            ok = SetNow(MainWindow.Handle, text);
+            done.Set();
+        });
+        return done.Wait(2000) && ok;
+    }
+
+    /// <summary>
+    /// From now on, text copied on this PC goes to <paramref name="copied"/> (on a pool thread); null stops it. What is
+    /// on the clipboard already stays here.
+    /// </summary>
+    public static void Watch(Action<string>? copied)
+    {
+        lock (gate)
+        {
+            watching?.Cancel();
+            watching = null;
+            if (copied is null) return;
+            watching = new CancellationTokenSource();
+            _ = PollAsync(copied, watching.Token);
+        }
+    }
+
+    static async Task PollAsync(Action<string> copied, CancellationToken token)
+    {
+        var seen = GetClipboardSequenceNumber();
+        while (true)
+        {
+            try
+            {
+                await Task.Delay(300, token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            var now = GetClipboardSequenceNumber();
+            if (now == seen) continue;
+            seen = now;
+            if (now == ownChange) continue; // the helper's own paste
+            var text = Read();
+            if (!string.IsNullOrEmpty(text) && !token.IsCancellationRequested) copied(text);
+        }
+    }
+
+    static unsafe bool SetNow(IntPtr owner, string text)
+    {
+        if (!Open(owner)) return false;
+        try
+        {
+            if (!EmptyClipboard()) return false;
+            var memory = GlobalAlloc(GMEM_MOVEABLE, (nuint)(text.Length + 1) * 2);
+            if (memory == IntPtr.Zero) return false;
+            var p = (char*)GlobalLock(memory);
+            if (p == null)
+            {
+                GlobalFree(memory);
+                return false;
+            }
+            text.AsSpan().CopyTo(new Span<char>(p, text.Length));
+            p[text.Length] = '\0';
+            GlobalUnlock(memory);
+            if (SetClipboardData(CF_UNICODETEXT, memory) != IntPtr.Zero) return true; // the clipboard owns the memory now
+            GlobalFree(memory);
+            return false;
+        }
+        finally
+        {
+            CloseClipboard();
+            ownChange = GetClipboardSequenceNumber();
+        }
+    }
+
+    /// <summary>The clipboard's text, or null (none, or the clipboard stayed busy). Reading needs no owner: any thread.</summary>
+    static unsafe string? Read()
+    {
+        if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !Open(IntPtr.Zero)) return null;
+        try
+        {
+            var memory = GetClipboardData(CF_UNICODETEXT);
+            if (memory == IntPtr.Zero) return null;
+            var p = (char*)GlobalLock(memory);
+            if (p == null) return null;
+            try
+            {
+                var text = new ReadOnlySpan<char>(p, (int)Math.Min((ulong)GlobalSize(memory) / 2, int.MaxValue));
+                var end = text.IndexOf('\0');
+                return new string(end >= 0 ? text[..end] : text);
+            }
+            finally
+            {
+                GlobalUnlock(memory);
+            }
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
+    /// <summary>Opens the clipboard, which another program may hold open for a moment: tries for about 200 ms.</summary>
+    static bool Open(IntPtr owner)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            if (OpenClipboard(owner)) return true;
+            Thread.Sleep(20);
+        }
+        return false;
+    }
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool OpenClipboard(IntPtr owner);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseClipboard();
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EmptyClipboard();
+
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr GetClipboardData(uint format);
+
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr SetClipboardData(uint format, IntPtr memory);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsClipboardFormatAvailable(uint format);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetClipboardSequenceNumber();
+
+    [LibraryImport("kernel32.dll")]
+    private static partial IntPtr GlobalAlloc(uint flags, nuint bytes);
+
+    [LibraryImport("kernel32.dll")]
+    private static unsafe partial void* GlobalLock(IntPtr memory);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GlobalUnlock(IntPtr memory);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial IntPtr GlobalFree(IntPtr memory);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nuint GlobalSize(IntPtr memory);
+}

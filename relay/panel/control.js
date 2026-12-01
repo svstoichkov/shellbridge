@@ -123,14 +123,41 @@ canvas.addEventListener('wheel', (ev) => {
   if (ev.deltaX) push({ k: 'wheel', d: Math.round(ev.deltaX * unit), h: true });
 }, { passive: false });
 
+// Ctrl+V and Shift+Insert paste. Their key is held back and the browser left to fire its paste event, which brings this
+// computer's clipboard (clipboard.js): its text goes onto the PC's clipboard first, then the key pastes it there.
+let heldPaste = null;
+const isPaste = (ev) => !ev.altKey && !ev.metaKey && ((ev.ctrlKey && ev.code === 'KeyV') || (ev.shiftKey && ev.code === 'Insert'));
+
+function sendHeldPaste() {
+  if (heldPaste) push(heldPaste);
+  heldPaste = null;
+}
+
+/** The browser's paste, while controlling: its text (if any) onto the PC's clipboard, then the paste key held back for it. */
+export function pasteToPc(text) {
+  if (text) push({ k: 'clip', v: text });
+  sendHeldPaste();
+}
+
+/** A paste too long to send: the PC does not paste what its own clipboard holds instead. */
+export function dropHeldPaste() {
+  heldPaste = null;
+}
+
 function onKey(ev, up) {
   if (!control.on) return;
   const k = SCAN[ev.code];
   if (!k) return;
-  ev.preventDefault();
   if (up) control.keys.delete(ev.code);
   else control.keys.set(ev.code, k);
-  push({ k: 'key', s: k[0], e: k[1] === 1, up });
+  const key = { k: 'key', s: k[0], e: k[1] === 1, up };
+  if (!up && isPaste(ev)) {
+    heldPaste = key;
+    setTimeout(sendHeldPaste, 0); // the paste event comes first, in this same task; without one the key goes as it is
+    return;
+  }
+  ev.preventDefault();
+  push(key);
 }
 $('stage').addEventListener('keydown', (ev) => onKey(ev, false));
 $('stage').addEventListener('keyup', (ev) => onKey(ev, true));

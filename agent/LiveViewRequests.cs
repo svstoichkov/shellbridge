@@ -9,7 +9,9 @@ namespace Shellbridge;
 /// The live view and live control for the relay's admin panel. stream_start runs <see cref="LiveStream"/> on a
 /// thread of its own (or changes its settings), each frame going out once the relay acknowledged the one before
 /// (frame_ack); stream_rate, stream_refresh and stream_stop steer it. control batches are applied in order on a
-/// thread of their own, only while the live view runs, since their positions are fractions of its frame.
+/// thread of their own, only while the live view runs, since their positions are fractions of its frame. While the
+/// helper controls, the clipboard's text goes both ways: their paste lands on it before the keys that paste it, and
+/// text copied here goes to them (clipboard).
 /// </summary>
 sealed class LiveViewRequests(RelayConnection relay, SessionState state)
 {
@@ -179,6 +181,7 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
         c.Cancel();
         streamRegion = null; // no live view, no control
         textFocus?.Stop();
+        Clipboard.Watch(null);
         var wasControlling = controlling;
         controlling = false;
         if (activity is not null && !state.Ended)
@@ -214,6 +217,7 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
         if (m.TryGetProperty("end", out var end) && end.ValueKind == JsonValueKind.True)
         {
             textFocus?.Stop();
+            Clipboard.Watch(null);
             if (!controlling) return;
             controlling = false;
             Ui.Activity("Your helper released control of the mouse and keyboard", "");
@@ -226,6 +230,7 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
         {
             controlling = true;
             controlBlockedReported = false;
+            Clipboard.Watch(SendCopied);
             Ui.Activity("Your helper took control of the mouse and keyboard", "");
             Ui.Status(UiState.Ok, "Your helper is controlling this PC");
         }
@@ -274,6 +279,10 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
                     Flush(); // what came before goes first
                     sent &= InputSim.SendLiveText(v.GetString()!); // typed on a phone
                     break;
+                case "clip" when e.TryGetProperty("v", out var clip) && clip.ValueKind == JsonValueKind.String:
+                    Flush(); // what came before goes first
+                    Paste(clip.GetString()!); // then the keys that paste it
+                    break;
                 case "sas":
                     sas = true;
                     break;
@@ -291,6 +300,31 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
             controlBlockedReported = true;
             Ui.Activity("Windows blocked your helper's input (a window running as administrator, or a secure screen)", "blocked");
         }
+    }
+
+    /// <summary>The helper's paste: their clipboard's text onto this PC's, before the keys that paste it.</summary>
+    static void Paste(string text)
+    {
+        if (text.Length is 0 or > Clipboard.MaxText) return;
+        if (Clipboard.Set(text)) Ui.Activity($"Your helper pasted text from their clipboard ({text.Length:N0} characters)", "");
+        else Ui.Activity("Your helper's paste did not reach the clipboard: another program kept it busy", "error");
+    }
+
+    /// <summary>Text copied on this PC while the helper controls goes to them, for their own clipboard.</summary>
+    void SendCopied(string text)
+    {
+        if (!controlling || state.Ended) return;
+        if (text.Length > Clipboard.MaxText)
+        {
+            Ui.Activity($"Text copied here was not sent to your helper: too long ({text.Length:N0} characters)", "skipped");
+            return;
+        }
+        relay.TrySend(m =>
+        {
+            m.WriteString("t", "clipboard");
+            m.WriteString("text", text);
+        }).GetAwaiter().GetResult();
+        Ui.Activity($"Text copied here went to your helper ({text.Length:N0} characters)", "");
     }
 
     static double? Fraction(JsonElement m, string name) =>

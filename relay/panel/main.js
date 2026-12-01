@@ -8,6 +8,7 @@ import { checkH264, onFrame } from './decoder.js';
 import { initControl } from './control.js';
 import { endKeyboard, onTextFocus } from './phone-keyboard.js';
 import { onVideo, renderVideo, sendWatch } from './live-view.js';
+import { endClipboard, onClipboard } from './clipboard.js';
 
 // The admin panel's entry: wires the modules together and hands each of the relay's messages to the one it concerns.
 
@@ -57,6 +58,9 @@ function onMessage(msg) {
     case 'text_focus':
       onTextFocus(msg);
       break;
+    case 'clipboard':
+      onClipboard(msg);
+      break;
     case 'video':
       if (msg.key === state.watching) onVideo(msg);
       break;
@@ -64,7 +68,13 @@ function onMessage(msg) {
 }
 
 initConnection({ onMessage, onFrame, onSignedOut: showLogin });
-initControl({ onEnd: endKeyboard, onChange: renderVideo });
+initControl({
+  onEnd: () => {
+    endKeyboard();
+    endClipboard();
+  },
+  onChange: renderVideo,
+});
 
 // Live view is offered once it is known whether this browser can decode its video.
 checkH264().then(() => {
