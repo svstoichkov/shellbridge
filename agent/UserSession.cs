@@ -79,6 +79,9 @@ static unsafe partial class UserSession
         return elevated;
     }
 
+    /// <summary>The signed-in person's own token (not elevated), or zero when nobody is. The caller closes it.</summary>
+    public static IntPtr SignedInToken() => WTSQueryUserToken(Session, out var token) ? token : IntPtr.Zero;
+
     /// <summary>The Desktop folder of whoever is signed in (wherever it was moved, OneDrive's too), or null when nobody is.</summary>
     public static string? DesktopFolder()
     {

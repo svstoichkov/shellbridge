@@ -44,7 +44,7 @@ Run it with Docker behind a TLS reverse proxy:
 ```yaml
 services:
   shellbridge:
-    build: https://github.com/svstoichkov/shellbridge.git#v1.23.0:relay
+    build: https://github.com/svstoichkov/shellbridge.git#v1.23.1:relay
     restart: unless-stopped
     read_only: true
     user: "1000:1000"

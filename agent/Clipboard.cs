@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text.Json;
 
 namespace Shellbridge;
 
@@ -8,7 +9,10 @@ namespace Shellbridge;
 /// heard (<see cref="ChangedSince"/>), and while the helper controls, every copy here goes to their panel
 /// (<see cref="Watch"/>), with its text if it is text. The window owns what Set puts there, so that runs on the UI thread, which never moves to
 /// another desktop as the capture and input threads of the service's helper do; the clipboard belongs to the window
-/// station, which the sign-in, lock and UAC screens share. Copies are noticed by the clipboard's sequence number,
+/// station, which the sign-in, lock and UAC screens share; but what a program copies through OLE and hands over only
+/// when asked (Explorer's files, Office's text) only processes of the signed-in person see, not the service's helper,
+/// which runs as SYSTEM: it then asks a copy of itself started as that person (<see cref="ReadAsSignedIn"/>,
+/// <see cref="PrintForHelper"/>). Copies are noticed by the clipboard's sequence number,
 /// looked at a few times a second while someone controls: no window message, which UIPI could hold back from the
 /// service's helper.
 /// </summary>
@@ -84,7 +88,8 @@ static partial class Clipboard
             if (now == ownChange) continue; // the helper's own paste
             var text = Read();
             if (string.IsNullOrEmpty(text)) text = null;
-            var files = text is null ? ReadFiles() : null;
+            IReadOnlyList<string>? files = text is null ? ReadFiles() : null;
+            if (text is null && files is null && UserSession.Helper && CountClipboardFormats() > 0) (text, files) = await ReadAsSignedIn(token);
             if (!token.IsCancellationRequested) copied(now, text, files);
         }
     }
@@ -185,6 +190,79 @@ static partial class Clipboard
         }
     }
 
+    /// <summary>
+    /// The service's helper: the clipboard's text and files as the signed-in person sees them, read by this exe started
+    /// as them with --read-clipboard (<see cref="PrintForHelper"/>), at most 5 s; (null, null) if that fails.
+    /// </summary>
+    static async Task<(string?, IReadOnlyList<string>?)> ReadAsSignedIn(CancellationToken cancel)
+    {
+        var token = UserSession.SignedInToken();
+        if (token == IntPtr.Zero || Environment.ProcessPath is not { } exe) return (null, null);
+        var environment = UserProcess.Environment(token);
+        try
+        {
+            var started = UserProcess.Create(token, exe, ["--read-clipboard"], null, environment, redirect: true);
+            try
+            {
+                started.Stderr?.Dispose();
+                using var output = new FileStream(started.Stdout!, FileAccess.Read);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+                timeout.CancelAfter(5000);
+                using var json = new MemoryStream();
+                // A reader that hangs (the program that copied does not answer it) would keep the clipboard open for
+                // everyone: it is ended, which also ends this read of its output.
+                var process = started.Process;
+                using (timeout.Token.Register(() => TerminateProcess(process, 1)))
+                {
+                    await output.CopyToAsync(json, CancellationToken.None);
+                }
+                if (timeout.IsCancellationRequested) return (null, null);
+                using var doc = JsonDocument.Parse(json.ToArray());
+                var root = doc.RootElement;
+                var text = root.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+                List<string>? files = root.TryGetProperty("files", out var f) && f.ValueKind == JsonValueKind.Array
+                    ? [.. f.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!)]
+                    : null;
+                return (string.IsNullOrEmpty(text) ? null : text, files is { Count: > 0 } ? files : null);
+            }
+            finally
+            {
+                UserSession.CloseHandle(started.Process);
+            }
+        }
+        catch (Exception e) when (e is IOException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        {
+            return (null, null);
+        }
+        finally
+        {
+            UserProcess.FreeEnvironment(environment);
+            UserSession.CloseHandle(token);
+        }
+    }
+
+    /// <summary>--read-clipboard: writes the clipboard's text and files as JSON to stdout, for the service's helper.</summary>
+    public static int PrintForHelper()
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var w = new Utf8JsonWriter(buffer))
+        {
+            w.WriteStartObject();
+            var text = Read();
+            if (!string.IsNullOrEmpty(text) && text.Length <= MaxText) w.WriteString("text", text);
+            if (ReadFiles() is { } files)
+            {
+                w.WriteStartArray("files");
+                foreach (var path in files) w.WriteStringValue(path);
+                w.WriteEndArray();
+            }
+            w.WriteEndObject();
+        }
+        using var stdout = Console.OpenStandardOutput();
+        stdout.Write(buffer.WrittenSpan);
+        return 0;
+    }
+
     /// <summary>Opens the clipboard, which another program may hold open for a moment: tries for about 200 ms.</summary>
     static bool Open(IntPtr owner)
     {
@@ -220,6 +298,13 @@ static partial class Clipboard
 
     [LibraryImport("user32.dll")]
     private static partial uint GetClipboardSequenceNumber();
+
+    [LibraryImport("user32.dll")]
+    private static partial int CountClipboardFormats();
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool TerminateProcess(IntPtr process, uint exitCode);
 
     [LibraryImport("kernel32.dll")]
     private static partial IntPtr GlobalAlloc(uint flags, nuint bytes);

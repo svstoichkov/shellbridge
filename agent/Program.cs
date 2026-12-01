@@ -9,12 +9,13 @@ namespace Shellbridge;
 
 static class Program
 {
-    public const string Version = "1.23.0";
+    public const string Version = "1.23.1";
 
     static int Main(string[] args)
     {
         Native.LoadDllsFromSystem32Only(); // first, before anything loads a DLL by name
         if (args is ["--service", ..]) return ServiceHost.Run(); // Start with Windows: the service, in session 0
+        if (args is ["--read-clipboard"]) return Clipboard.PrintForHelper(); // started by the service's helper, as the signed-in person
         Native.KeepAwake(); // on the main (UI) thread, which lives as long as the agent
 
         // The relay address and agent key are built in (agent/build.ps1); --relay and --key override them.
