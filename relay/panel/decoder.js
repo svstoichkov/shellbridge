@@ -1,7 +1,7 @@
 import { $ } from './dom.js';
 import { state } from './state.js';
 import { send } from './connection.js';
-import { fitPicture } from './actual-size.js';
+import { fitPicture } from './zoom.js';
 
 // The live view's picture: frames from the relay, their receipts, the H.264 decoder, the canvas and the stats line.
 const canvas = $('canvas');
