@@ -1,6 +1,6 @@
 {
   "name": "shellbridge-relay",
-  "version": "1.21.6",
+  "version": "1.21.7",
   "private": true,
   "type": "module",
   "description": "shellbridge relay: connects portable agents to the operator API",

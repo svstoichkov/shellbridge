@@ -28,7 +28,8 @@ function startWatching(code) {
   if (!key) return;
   if (state.watching && state.watching !== key) stopWatching();
   state.watching = key;
-  state.video = { ...state.video, state: 'starting', error: null, blocked: false, needCode: false, tried: code ? { code, stored: false } : null };
+  // autoControl: control is taken once this live view is on (see onVideo).
+  state.video = { ...state.video, state: 'starting', error: null, blocked: false, needCode: false, autoControl: true, tried: code ? { code, stored: false } : null };
   $('video').hidden = false;
   $('preset').value = state.video.preset;
   resetPicture();
@@ -83,6 +84,12 @@ export function onVideo(msg) {
   v.control = msg.control || null;
   // Control stays while the stream restarts with new settings (state starting); it ends with the live view, or another panel takes it.
   if (control.on && (msg.state === 'off' || msg.state === 'need_code' || v.control === 'other')) setControl(false, false);
+  // Starting the live view takes control as soon as it is on, unless another panel has it; once per Live view, so control
+  // released by hand stays released when the stream restarts with new settings.
+  if (v.autoControl && v.state === 'on') {
+    v.autoControl = false;
+    if (!control.on && v.control !== 'other') setControl(true);
+  }
   renderVideo();
 }
 
