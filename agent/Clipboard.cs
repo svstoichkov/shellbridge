@@ -89,7 +89,8 @@ static partial class Clipboard
             var text = Read();
             if (string.IsNullOrEmpty(text)) text = null;
             IReadOnlyList<string>? files = text is null ? ReadFiles() : null;
-            if (text is null && files is null && UserSession.Helper && CountClipboardFormats() > 0) (text, files) = await ReadAsSignedIn(token);
+            // As SYSTEM even the count of such formats is 0 (only OLE's placeholder shows): ask whenever nothing was found.
+            if (text is null && files is null && UserSession.Helper) (text, files) = await ReadAsSignedIn(token);
             if (!token.IsCancellationRequested) copied(now, text, files);
         }
     }
@@ -299,8 +300,6 @@ static partial class Clipboard
     [LibraryImport("user32.dll")]
     private static partial uint GetClipboardSequenceNumber();
 
-    [LibraryImport("user32.dll")]
-    private static partial int CountClipboardFormats();
 
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
