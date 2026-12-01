@@ -51,6 +51,7 @@ export function setControl(on, tell = true) {
   control.on = on;
   control.queue = [];
   control.move = null;
+  if (on && state.watching) send({ t: 'control', key: state.watching, take: true, events: [], textFocus: touch });
   $('stage').classList.toggle('controlling', on);
   $('control').textContent = on ? 'Release control' : 'Take control';
   $('control').classList.toggle('primary', on);

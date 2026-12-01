@@ -16,6 +16,7 @@ function onMessage(msg) {
   switch (msg.t) {
     case 'hello':
       $('version').textContent = `shellbridge ${msg.version}`;
+      state.panelId = msg.panel;
       state.sessions = new Map(msg.sessions.map((s) => [s.key, s]));
       if (state.selected && !state.sessions.has(state.selected) && state.selectedPc) {
         // The relay restarted: the same PC under its new key, and its live view again if it was on.

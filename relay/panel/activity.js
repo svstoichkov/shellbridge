@@ -128,6 +128,7 @@ function renderEvent(ev) {
       return h('article', { class: 'ev minor' }, head(ev, 'The helper ended the session'));
     case 'video':
     case 'control':
+    case 'file':
     case 'agent':
       return h('article', { class: 'ev minor' }, head(ev, ev.text));
     default:

@@ -21,7 +21,7 @@ function onPanel(a, req) {
   a.signInExpires = signIn.expires;
   a.subscribed = null;
   a.watching = null;
-  a.send(JSON.stringify({ t: 'hello', version: VERSION, presets: VIDEO_PRESETS, customLimits: CUSTOM_LIMITS, sessions: summaries() }));
+  a.send(JSON.stringify({ t: 'hello', version: VERSION, panel: a.pid, presets: VIDEO_PRESETS, customLimits: CUSTOM_LIMITS, sessions: summaries() }));
   a.on('message', (data, isBinary) => {
     if (isBinary) return;
     let msg;

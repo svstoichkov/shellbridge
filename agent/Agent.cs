@@ -13,6 +13,7 @@ sealed class Agent
     readonly RelayConnection relay;
     readonly ScreenRequests screen;
     readonly LiveViewRequests liveView;
+    readonly FileRequests files;
     readonly RequestDispatcher requests;
 
     /// <param name="fixedCode">With Start with Windows on, the PC's fixed code (and no idle end); otherwise null, for a new one every session.</param>
@@ -23,8 +24,9 @@ sealed class Agent
         code = new SessionCode(fixedCode);
         relay = new RelayConnection(relayUri, agentKey, info, code, state);
         screen = new ScreenRequests(relay, state);
-        liveView = new LiveViewRequests(relay, state);
-        requests = new RequestDispatcher(relay, code, state, new ShellRequests(relay, shells, state), screen, liveView);
+        files = new FileRequests(relay);
+        liveView = new LiveViewRequests(relay, state, files);
+        requests = new RequestDispatcher(relay, code, state, new ShellRequests(relay, shells, state), screen, liveView, files);
     }
 
     public async Task RunAsync(CancellationToken token)
@@ -38,6 +40,7 @@ sealed class Agent
     {
         state.End();
         liveView.StopStream(null);
+        files.AbortAll();
         relay.Close();
     }
 }

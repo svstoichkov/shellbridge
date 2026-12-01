@@ -42,8 +42,10 @@ export function control(a, msg) {
     if (v.controller === a) endControl(rec, true);
     return;
   }
+  // `take`: the panel took control (with no events yet), so the relay and the PC know at once: before its first mouse or
+  // key event the controller already gets the PC's clipboard and may send or download files.
   const events = cleanControl(msg.events);
-  if (!events.length) return;
+  if (!events.length && msg.take !== true) return;
   if (v.controller !== a) {
     const taken = Boolean(v.controller);
     v.controller = a;
@@ -63,14 +65,19 @@ export function control(a, msg) {
 
 /**
  * The agent's `clipboard`: something was copied on the PC while a panel controls it (its clipboard's sequence number,
- * and its text if it is text), for that panel only. A text's size is logged, never the text.
+ * its text if it is text, the names and sizes of files copied in Explorer, which the panel may download, files.mjs),
+ * for that panel only. A text's size is logged, never the text.
  */
 export function clipboardFromPc(rec, msg) {
   const a = rec?.video?.controller;
   if (!a || a.readyState !== a.OPEN || !rec.session || !Number.isInteger(msg.seq) || msg.seq < 0 || msg.seq > 0xffffffff) return;
   const text = typeof msg.text === 'string' && msg.text && msg.text.length <= MAX_CLIPBOARD_TEXT ? msg.text : undefined;
   if (text) log('clipboard from the PC', label(rec.session), `${text.length} chars`);
-  a.send(JSON.stringify({ t: 'clipboard', key: rec.key, seq: msg.seq, text }));
+  const files = Array.isArray(msg.files)
+    ? msg.files.slice(0, 200).filter((f) => f && typeof f.name === 'string' && Number.isSafeInteger(f.size) && f.size >= 0).map((f) => ({ name: f.name.slice(0, 260), size: f.size }))
+    : undefined;
+  const folders = Number.isSafeInteger(msg.folders) && msg.folders > 0 ? msg.folders : undefined;
+  a.send(JSON.stringify({ t: 'clipboard', key: rec.key, seq: msg.seq, text, files, folders }));
 }
 
 /** The agent's `text_focus`: whether a text field has focus on the PC, for the phone that controls it. */

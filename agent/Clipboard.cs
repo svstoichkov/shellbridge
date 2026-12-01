@@ -17,6 +17,7 @@ static partial class Clipboard
     /// <summary>The most text that goes either way, in characters.</summary>
     public const int MaxText = 1_000_000;
     const uint CF_UNICODETEXT = 13;
+    const uint CF_HDROP = 15;
     const uint GMEM_MOVEABLE = 0x0002;
 
     static readonly Lock gate = new();
@@ -39,10 +40,10 @@ static partial class Clipboard
 
     /// <summary>
     /// From now on, every copy on this PC goes to <paramref name="copied"/> (on a pool thread): the clipboard's sequence
-    /// number, and its text, or null when it holds no text (files, a picture); null stops it. What is on the clipboard
-    /// already stays here.
+    /// number, its text (or null), and the files and folders copied in Explorer (or null); null stops it. What is on
+    /// the clipboard already stays here.
     /// </summary>
-    public static void Watch(Action<uint, string?>? copied)
+    public static void Watch(Action<uint, string?, IReadOnlyList<string>?>? copied)
     {
         lock (gate)
         {
@@ -65,7 +66,7 @@ static partial class Clipboard
         return now != (known ?? watchedFrom) && now != ownChange;
     }
 
-    static async Task PollAsync(Action<uint, string?> copied, uint seen, CancellationToken token)
+    static async Task PollAsync(Action<uint, string?, IReadOnlyList<string>?> copied, uint seen, CancellationToken token)
     {
         while (true)
         {
@@ -82,7 +83,9 @@ static partial class Clipboard
             seen = now;
             if (now == ownChange) continue; // the helper's own paste
             var text = Read();
-            if (!token.IsCancellationRequested) copied(now, string.IsNullOrEmpty(text) ? null : text);
+            if (string.IsNullOrEmpty(text)) text = null;
+            var files = text is null ? ReadFiles() : null;
+            if (!token.IsCancellationRequested) copied(now, text, files);
         }
     }
 
@@ -129,6 +132,47 @@ static partial class Clipboard
                 var text = new ReadOnlySpan<char>(p, (int)Math.Min((ulong)GlobalSize(memory) / 2, int.MaxValue));
                 var end = text.IndexOf('\0');
                 return new string(end >= 0 ? text[..end] : text);
+            }
+            finally
+            {
+                GlobalUnlock(memory);
+            }
+        }
+        finally
+        {
+            CloseClipboard();
+        }
+    }
+
+    /// <summary>
+    /// The paths of the files and folders on the clipboard (copied in Explorer: CF_HDROP, a DROPFILES header and then
+    /// the paths, each ending in a zero, the list in another), or null.
+    /// </summary>
+    static unsafe List<string>? ReadFiles()
+    {
+        if (!IsClipboardFormatAvailable(CF_HDROP) || !Open(IntPtr.Zero)) return null;
+        try
+        {
+            var memory = GetClipboardData(CF_HDROP);
+            if (memory == IntPtr.Zero) return null;
+            var p = (byte*)GlobalLock(memory);
+            if (p == null) return null;
+            try
+            {
+                var size = (long)GlobalSize(memory);
+                var offset = *(uint*)p; // DROPFILES.pFiles
+                var wide = *(int*)(p + 16) != 0; // DROPFILES.fWide
+                if (!wide || offset < 20 || offset >= size) return null;
+                var all = new ReadOnlySpan<char>(p + offset, (int)Math.Min((size - offset) / 2, int.MaxValue));
+                var paths = new List<string>();
+                while (all.Length > 0 && all[0] != '\0')
+                {
+                    var end = all.IndexOf('\0');
+                    if (end < 0) break;
+                    paths.Add(new string(all[..end]));
+                    all = all[(end + 1)..];
+                }
+                return paths;
             }
             finally
             {

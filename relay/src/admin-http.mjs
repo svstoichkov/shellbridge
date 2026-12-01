@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ADMIN_TOKEN, VERSION } from './config.mjs';
 import { json } from './util.mjs';
-import { adminSignIn, login, logout } from './admin-auth.mjs';
+import { adminSignIn, sameOrigin, login, logout } from './admin-auth.mjs';
+import { upload, download } from './files.mjs';
 import { findImage } from './records.mjs';
 
 const PANEL_DIR = fileURLToPath(new URL('../panel/', import.meta.url));
@@ -82,6 +83,14 @@ export async function handleAdmin(req, res, url) {
 
   if (path_ === '/admin/me' && read) return json(res, 200, { version: VERSION });
 
+  // Files to and from the PC a panel controls (files.mjs): its panel id, the record's key, and for a download the copy and the file's place in it.
+  const put = /^\/admin\/files\/([\w-]{1,64})\/([\w-]{1,64})$/.exec(path_);
+  if (put && req.method === 'POST') {
+    if (!req.headers.origin || !sameOrigin(req)) return json(res, 403, { error: 'not from this site' });
+    return await upload(req, res, put[1], put[2], url);
+  }
+  const get = /^\/admin\/files\/([\w-]{1,64})\/([\w-]{1,64})\/(\d{1,10})\/(\d{1,4})$/.exec(path_);
+  if (get && req.method === 'GET') return await download(req, res, get[1], get[2], Number(get[3]), Number(get[4]));
   const img = /^\/admin\/image\/(\d{1,12})$/.exec(path_);
   if (img && read) {
     const png = findImage(Number(img[1]));

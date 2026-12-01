@@ -14,7 +14,7 @@ namespace Shellbridge;
 /// that paste it, unless something was copied here since they last heard, and every copy here goes to them (clipboard),
 /// with its text if it is text.
 /// </summary>
-sealed class LiveViewRequests(RelayConnection relay, SessionState state)
+sealed class LiveViewRequests(RelayConnection relay, SessionState state, FileRequests files)
 {
     // Live view: frames go out while the relay's admin panel watches (LiveStream, on its own thread), one at a time.
     readonly object streamGate = new();
@@ -316,9 +316,10 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
 
     /// <summary>
     /// A copy on this PC while the helper controls: they hear of every one (so their next paste leaves it be), and get
-    /// its text, if it is text, for their own clipboard.
+    /// its text, if it is text, for their own clipboard, or the names and sizes of the files copied in Explorer, which
+    /// they may then download (<see cref="FileRequests"/>).
     /// </summary>
-    void SendCopied(uint seq, string? text)
+    void SendCopied(uint seq, string? text, IReadOnlyList<string>? paths)
     {
         if (!controlling || state.Ended) return;
         if (text is { Length: > Clipboard.MaxText })
@@ -326,11 +327,24 @@ sealed class LiveViewRequests(RelayConnection relay, SessionState state)
             Ui.Activity($"Text copied here was not sent to your helper: too long ({text.Length:N0} characters)", "skipped");
             text = null;
         }
+        files.Offer(seq, paths);
+        var (copied, folders) = paths is null ? ([], 0) : FileRequests.ListCopy(paths);
         relay.TrySend(m =>
         {
             m.WriteString("t", "clipboard");
             m.WriteNumber("seq", seq);
             if (text is not null) m.WriteString("text", text);
+            if (paths is null) return;
+            m.WriteStartArray("files");
+            foreach (var (name, size) in copied.Take(200))
+            {
+                m.WriteStartObject();
+                m.WriteString("name", name);
+                m.WriteNumber("size", size);
+                m.WriteEndObject();
+            }
+            m.WriteEndArray();
+            m.WriteNumber("folders", folders);
         }).GetAwaiter().GetResult();
         if (text is not null) Ui.Activity($"Text copied here went to your helper ({text.Length:N0} characters)", "");
     }

@@ -9,7 +9,7 @@ namespace Shellbridge;
 /// handled before it.
 /// </summary>
 sealed class RequestDispatcher(RelayConnection relay, SessionCode code, SessionState state,
-    ShellRequests shells, ScreenRequests screen, LiveViewRequests liveView)
+    ShellRequests shells, ScreenRequests screen, LiveViewRequests liveView, FileRequests files)
 {
     /// <summary>
     /// Handles one message from the relay, other than welcome and error. <paramref name="m"/> is valid only until
@@ -80,6 +80,9 @@ sealed class RequestDispatcher(RelayConnection relay, SessionCode code, SessionS
             case "stream_rate":
                 liveView.SetRate(m);
                 break;
+            case "file_put" or "file_chunk" or "file_end" or "file_get" or "file_next" or "file_abort":
+                await files.HandleAsync(type, id, m);
+                break;
             case "stream_stop":
                 await liveView.StopAsync(id);
                 break;
@@ -99,5 +102,9 @@ sealed class RequestDispatcher(RelayConnection relay, SessionCode code, SessionS
     }
 
     /// <summary>The connection closed: the live view stops (the relay starts it again after a reconnect if someone still watches).</summary>
-    public void ConnectionClosed() => liveView.StopStream(null);
+    public void ConnectionClosed()
+    {
+        liveView.StopStream(null);
+        files.AbortAll(); // the relay forgot them
+    }
 }

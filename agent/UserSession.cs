@@ -79,6 +79,32 @@ static unsafe partial class UserSession
         return elevated;
     }
 
+    /// <summary>The Desktop folder of whoever is signed in (wherever it was moved, OneDrive's too), or null when nobody is.</summary>
+    public static string? DesktopFolder()
+    {
+        if (!WTSQueryUserToken(Session, out var token)) return null;
+        try
+        {
+            var desktop = new Guid("B4BFCC3A-DB2C-424C-B029-7FE99A87C641"); // FOLDERID_Desktop
+            if (SHGetKnownFolderPath(&desktop, 0, token, out var path) != 0) return null;
+            try
+            {
+                return Marshal.PtrToStringUni(path);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(path);
+            }
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    [LibraryImport("shell32.dll")]
+    private static partial int SHGetKnownFolderPath(Guid* folder, uint flags, IntPtr token, out IntPtr path);
+
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool ProcessIdToSessionId(uint processId, out uint sessionId);
